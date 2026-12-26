@@ -1,0 +1,82 @@
+namespace etch
+
+/// A picture ready to go into the PDF.
+pub struct Picture {
+    /// Stored pixel width (after optional resample).
+    pub w: u32
+    pub h: u32
+    /// JPEG bytes (`jpeg == true`) or zlib-deflated RGB.
+    pub data: Vec<u8>
+    pub jpeg: bool
+    pub gray: bool
+    /// zlib-deflated opacity, empty when the picture is opaque.
+    pub mask: Vec<u8>
+}
+
+/// The bytes were not an image Etch can read.
+@derive(Copy, Eq, Show)
+pub struct BadPicture {}
+
+/// A JPEG up to this size goes in as it came.
+const MAX_JPEG_PIXELS: u32 = 1000
+
+/// Compression for embedded images.
+const PICTURE_LEVEL: u8 = 1u8
+
+/// Decodes `bytes` into a PDF-ready `Picture`. The pixel box keeps the stored
+/// raster near 300 DPI at its printed size; callers compute it from the page box.
+pub fn load_picture(bytes: [u8], max_px_w: u32, max_px_h: u32) -> Picture fails { BadPicture } {
+    try {
+        load_picture_inner(bytes, max_px_w, max_px_h)?
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => fail BadPicture {}
+    }
+}
+
+priv fn load_picture_inner(bytes: [u8], max_px_w: u32, max_px_h: u32) -> Picture fails { image.Error } {
+    let caps = image.Caps.default()
+    let head = image.inspect(bytes, caps)?
+    if head.w == 0 || head.h == 0 { fail image.Error.Malformed }
+    let pic = image.decode(bytes, caps)?
+    // PDF readers take JPEG directly, so a small one goes in untouched.
+    if head.format == .Jpeg && head.channels != 4u8 && head.w <= MAX_JPEG_PIXELS && head.h <= MAX_JPEG_PIXELS {
+        return Picture { w: head.w, h: head.h, data: bytes.to_vec(), jpeg: true, gray: head.channels == 1u8, mask: [] }
+    }
+    let (w, h) = fit_picture(pic.w, pic.h, max_px_w, max_px_h)
+    if w != pic.w || h != pic.h { pic = image.resample(pic, w, h, .Lanczos)? }
+    let rgb: Vec<u8> = Vec.with_capacity(pic.pixels.len() / 4 * 3)
+    let alpha: Vec<u8> = Vec.with_capacity(pic.pixels.len() / 4)
+    let opaque = true
+    let i = 0u64
+    while i < pic.pixels.len() {
+        rgb.push(pic.pixels[i])
+        rgb.push(pic.pixels[i + 1])
+        rgb.push(pic.pixels[i + 2])
+        let a = pic.pixels[i + 3]
+        alpha.push(a)
+        if a != 255u8 { opaque = false }
+        i = i + 4
+    }
+    Picture {
+        w: pic.w,
+        h: pic.h,
+        data: std.compress.deflate.deflate_zlib_level(rgb, PICTURE_LEVEL),
+        jpeg: false,
+        gray: false,
+        mask: if opaque { [] } else { std.compress.deflate.deflate_zlib_level(alpha, PICTURE_LEVEL) },
+    }
+}
+
+/// The size, in pixels, a `w` by `h` picture is stored at inside a box.
+pub fn fit_picture(w: u32, h: u32, max_px_w: u32, max_px_h: u32) -> (u32, u32) {
+    if w == 0 || h == 0 { return (1, 1) }
+    let box_w = if max_px_w == 0u32 { 1u32 } else { max_px_w }
+    let box_h = if max_px_h == 0u32 { 1u32 } else { max_px_h }
+    if w <= box_w && h <= box_h { return (w, h) }
+    let (a, b) = (w.to_u64(), h.to_u64())
+    let (bw, bh) = (box_w.to_u64(), box_h.to_u64())
+    let (x, y) = if a * bh > b * bw { (bw, (b * bw + a / 2) / a) } else { ((a * bh + b / 2) / b, bh) }
+    let fx = if x == 0 { 1 } else { x.to_u32() }
+    let fy = if y == 0 { 1 } else { y.to_u32() }
+    (fx, fy)
+}
