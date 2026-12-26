@@ -1,0 +1,448 @@
+namespace etch
+
+const FT_STYLE: TextStyle = TextStyle { bold: false, size: 1000 }
+const FT_NOT_FOUND: u64 = 0xffff_ffff_ffff_ffff
+
+priv fn ft_lines(t: str, max: i64) -> Vec<str> fails { std.Malformed } {
+    let spans: Vec<Span> = []
+    let b = std.bytes.of_str(t)
+    FT_STYLE.wrap(Printed { bytes: b }, max, 0, ALL_LINES, mut spans)
+    let out: Vec<str> = []
+    for s in spans { out.push(std.text.from_utf8_slice(b[s.a..s.b])?) }
+    out
+}
+
+priv fn ft_find(haystack: [u8], needle: [u8], from: u64) -> u64 {
+    if needle.len() == 0 { return from }
+    if haystack.len() < needle.len() || from > haystack.len() - needle.len() { return FT_NOT_FOUND }
+    let i = from
+    while i + needle.len() <= haystack.len() {
+        let ok = true
+        for j in 0u64..needle.len() {
+            if haystack[i + j] != needle[j] { ok = false }
+        }
+        if ok { return i }
+        i = i + 1
+    }
+    FT_NOT_FOUND
+}
+
+priv fn ft_contains(haystack: [u8], needle: [u8]) -> bool { ft_find(haystack, needle, 0) != FT_NOT_FOUND }
+
+priv fn ft_starts_at(data: [u8], at: u64, prefix: [u8]) -> bool {
+    if at + prefix.len() > data.len() { return false }
+    for i in 0u64..prefix.len() { if data[at + i] != prefix[i] { return false } }
+    true
+}
+
+priv fn ft_starts_with(data: [u8], prefix: [u8]) -> bool { ft_starts_at(data, 0, prefix) }
+
+priv fn ft_ends_with(data: [u8], suffix: [u8]) -> bool {
+    if suffix.len() > data.len() { return false }
+    ft_starts_at(data, data.len() - suffix.len(), suffix)
+}
+
+priv fn ft_read_u64(data: [u8], at: u64) -> (u64, u64) {
+    let i = at
+    let v = 0u64
+    while i < data.len() {
+        let c = data[i]
+        if c < '0' || c > '9' { break }
+        v = v * 10 + (c - '0').to_u64()
+        i = i + 1
+    }
+    (v, i)
+}
+
+/// Byte range of the `which`-th FlateDecode stream (page streams come first).
+priv fn ft_content_range(pdf: [u8], which: u64) -> (u64, u64) {
+    let needle = std.bytes.of_str("/Filter/FlateDecode/Length ")
+    let marker = std.bytes.of_str(">>stream\n")
+    let at = 0u64
+    let k = 0u64
+    while k <= which {
+        let idx = ft_find(pdf, needle, at)
+        assert idx != FT_NOT_FOUND
+        let (len, after) = ft_read_u64(pdf, idx + needle.len())
+        let m = ft_find(pdf, marker, after)
+        assert m != FT_NOT_FOUND
+        let start = m + marker.len()
+        if k == which { return (start, len) }
+        at = start + len
+        k = k + 1
+    }
+    (0, 0)
+}
+
+priv fn ft_content_stream(pdf: [u8], which: u64) -> Vec<u8> fails { std.compress.deflate.Error } {
+    let (a, len) = ft_content_range(pdf, which)
+    std.compress.deflate.inflate_zlib(pdf[a..a + len], std.compress.deflate.Options.default())?
+}
+
+priv fn ft_rect_page(i: i64) -> Page {
+    let ops: Vec<Op> = [Op.Rect { x: 3600, y: 3600, w: 1000 * i, h: 1000, color: INK }]
+    Page { ops: move ops }
+}
+
+test "reads UTF-8 and Windows text as the same bytes" {
+    let utf = std.bytes.Bytes.new()
+    assert push_printed(mut utf, std.bytes.of_str("Ñandú €5 “x” 漢"), true) == 1
+    let win = std.bytes.Bytes.new()
+    let raw: [u8] = [209u8, 'a', 'n', 'd', 250u8, ' ', 128u8, '5', ' ', 147u8, 'x', 148u8, ' ', '?']
+    assert push_printed(mut win, raw, false) == 0
+    assert utf.view_of() == win.view_of()
+}
+
+test "next_char reads UTF-8 code points and advances" {
+    let s = std.bytes.of_str("AÑ€😀")
+    let i = 0u64
+    assert next_char(s, mut i) == 65u32
+    assert i == 1
+    assert next_char(s, mut i) == 209u32
+    assert i == 3
+    assert next_char(s, mut i) == 8364u32
+    assert i == 6
+    assert next_char(s, mut i) == 0x1f600u32
+    assert i == 10
+}
+
+test "Name counts lost characters and keeps raw text" {
+    let name = Name.of("漢字 (x)")
+    assert name.lost == 2
+    assert same(name.printed().bytes, std.bytes.of_str("?? (x)"))
+    assert same(name.raw, std.bytes.of_str("漢字 (x)"))
+    let plain = Name.of("Café")
+    assert plain.lost == 0
+    assert same(plain.printed().bytes, [67u8, 97u8, 102u8, 233u8])
+    assert plain.raw.len() == 0
+    assert same(Name.of("漢").printed().bytes, Name.of("京").printed().bytes)
+    assert !same(Name.of("漢").raw, Name.of("京").raw)
+    assert same(Name.of("é").printed().bytes, Name.of("é").printed().bytes)
+}
+
+test "wraps at spaces, inside long words and at line breaks" {
+    // Helvetica digits are 556 wide and a space 278.
+    assert ft_lines("11 22 33", 2502)? == ["11 22", "33"]
+    assert ft_lines("11 22 33", 2501)? == ["11", "22", "33"]
+    assert ft_lines("11111", 1112)? == ["11", "11", "1"]
+    assert ft_lines("1\n\n2", 9999)? == ["1", "", "2"]
+    assert ft_lines("", 1000)? == [""]
+    assert ft_lines("1", 10)? == ["1"]
+}
+
+test "wrap honors the start offset and the line limit" {
+    let b = std.bytes.of_str("11 22\n33 44")
+    let spans: Vec<Span> = []
+    FT_STYLE.wrap(Printed { bytes: b }, 2502, 0, 1, mut spans)
+    assert spans.len() == 1
+    assert spans[0].a == 0 && spans[0].b == 5
+    FT_STYLE.wrap(Printed { bytes: b }, 2502, 6, ALL_LINES, mut spans)
+    assert spans.len() == 1
+    assert spans[0].a == 6 && spans[0].b == 11
+}
+
+test "measures text and finds its longest line" {
+    let p = Name.of("11\n111").printed()
+    assert FT_STYLE.width(p) == 5 * 556
+    assert FT_STYLE.longest_line(p) == 3 * 556
+    assert FT_STYLE.width(Name.of("11").printed()) == 1112
+    assert FT_STYLE.measure(Name.of("11").printed()) == 1112
+    let big = TextStyle { bold: false, size: 2000 }
+    assert big.measure(Name.of("11").printed()) == 2224
+    assert FT_STYLE.length(556) == 556
+    assert FT_STYLE.em(556) == 556
+    let small = TextStyle { bold: false, size: 500 }
+    assert small.em(556) == 1112
+    assert small.measure(Name.of("11").printed()) == 556
+    // A line break has width 0 in the width table.
+    assert FT_STYLE.width(Name.of("1\n1").printed()) == 1112
+}
+
+test "only plain figures are aligned right and signed" {
+    assert Name.of("$ 1.234,50").printed().is_figure()
+    assert Name.of("-3%").printed().is_figure()
+    assert Name.of("€ 5").printed().is_figure()
+    assert !Name.of("12 kg").printed().is_figure()
+    assert !Name.of("-").printed().is_figure()
+    assert Name.of("+4,5%").printed().sign() == 1
+    assert Name.of("-$ 10").printed().sign() == -1
+    assert Name.of("0,00%").printed().sign() == 0
+    assert Name.of("n/a").printed().sign() == 0
+    assert Name.of("2024-01-05").printed().sign() == 0
+    assert Name.of("10-").printed().sign() == -1
+}
+
+test "colors parse, tint, and stay readable" {
+    assert Color.parse("#C5203a") == .Some(RED)
+    assert Color.parse("fff") == .Some(WHITE)
+    assert Color.parse("navy") == .Some(NAVY)
+    assert Color.parse("red") == .Some(RED)
+    assert Color.parse("green") == .Some(GREEN)
+    assert Color.parse("blue") == .Some(BLUE)
+    assert Color.parse("amber") == .Some(AMBER)
+    assert Color.parse("purple") == .Some(PURPLE)
+    assert Color.parse("teal") == .Some(TEAL)
+    assert Color.parse("pink") == .Some(PINK)
+    assert Color.parse("gray") == .Some(GRAY)
+    assert Color.parse("#15110e") == .Some(Color { r: 21u8, g: 17u8, b: 14u8 })
+    assert Color.parse("abc") == .Some(Color { r: 170u8, g: 187u8, b: 204u8 })
+    assert Color.parse("#12345") == .None
+    assert Color.parse("crimsonish") == .None
+    assert WHITE.luma() == 255u32
+    assert RED.luma() == 84u32
+    assert WHITE.readable().luma() <= 106u32
+    assert WHITE.on() == INK
+    assert NAVY.on() == WHITE
+    assert INK.readable() == INK
+    assert NAVY.readable() == NAVY
+    assert RED.tint(100) == RED
+    assert RED.tint(0) == WHITE
+    assert WHITE.tint(8) == WHITE
+    assert INK.tint(8) == Color { r: 237u8, g: 238u8, b: 239u8 }
+}
+
+test "PNG pictures load as compressed RGB with no mask" {
+    let pixels: Vec<u8> = []
+    for _ in 0u64..16u64 {
+        pixels.push(10u8)
+        pixels.push(20u8)
+        pixels.push(30u8)
+        pixels.push(255u8)
+    }
+    let png = image.png_encode(image.Image { w: 4, h: 4, pixels: move pixels })?
+    let pic = load_picture(png, 100u32, 100u32)?
+    assert pic.w == 4 && pic.h == 4
+    assert !pic.jpeg && !pic.gray
+    assert pic.mask.len() == 0
+    let raw = std.compress.deflate.inflate_zlib(pic.data, std.compress.deflate.Options.default())?
+    assert raw.len() == 48
+    assert raw[0] == 10u8 && raw[1] == 20u8 && raw[2] == 30u8
+    assert raw[45] == 10u8 && raw[46] == 20u8 && raw[47] == 30u8
+}
+
+test "PNG pictures with transparency load an alpha mask" {
+    let pixels: Vec<u8> = []
+    for i in 0u64..4u64 {
+        pixels.push(255u8)
+        pixels.push(0u8)
+        pixels.push(0u8)
+        pixels.push(if i == 0 { 0u8 } else { 255u8 })
+    }
+    let png = image.png_encode(image.Image { w: 2, h: 2, pixels: move pixels })?
+    let pic = load_picture(png, 100u32, 100u32)?
+    assert pic.w == 2 && pic.h == 2
+    assert pic.mask.len() > 0
+    let alpha = std.compress.deflate.inflate_zlib(pic.mask, std.compress.deflate.Options.default())?
+    assert alpha.len() == 4
+    assert alpha[0] == 0u8
+    assert alpha[1] == 255u8
+}
+
+test "small opaque JPEG passes through untouched" {
+    let pixels: Vec<u8> = []
+    for _ in 0u64..16u64 {
+        pixels.push(200u8)
+        pixels.push(100u8)
+        pixels.push(50u8)
+        pixels.push(255u8)
+    }
+    let jpg = image.jpeg_encode(image.Image { w: 4, h: 4, pixels: move pixels }, 80u32)?
+    let pic = load_picture(jpg, 16u32, 16u32)?
+    assert pic.jpeg
+    assert !pic.gray
+    assert pic.w == 4 && pic.h == 4
+    assert same(pic.data, jpg)
+    assert pic.mask.len() == 0
+    // A small JPEG is passed through even when its box is smaller.
+    let small = load_picture(jpg, 2u32, 2u32)?
+    assert small.jpeg && small.w == 4 && small.h == 4
+}
+
+test "unreadable bytes fail as BadPicture" {
+    let bad = try {
+        load_picture([1u8, 2u8, 3u8, 4u8], 100u32, 100u32)?
+        false
+    } catch {
+        BadPicture { .. } => true
+    }
+    assert bad
+    let truncated = try {
+        load_picture([137u8, 80u8, 78u8, 71u8], 100u32, 100u32)?
+        false
+    } catch {
+        BadPicture { .. } => true
+    }
+    assert truncated
+}
+
+test "pictures are stored down to the pixel box preserving aspect" {
+    assert fit_picture(512, 512, 175, 175) == (175, 175)
+    assert fit_picture(2000, 100, 583, 175) == (583, 29)
+    assert fit_picture(100, 100, 583, 175) == (100, 100)
+    assert fit_picture(20000, 1, 583, 175) == (583, 1)
+    assert fit_picture(100, 100, 0, 0) == (1, 1)
+    let pixels: Vec<u8> = [255u8 for _ in 0..800]
+    let png = image.png_encode(image.Image { w: 20, h: 10, pixels: move pixels })?
+    let pic = load_picture(png, 10u32, 10u32)?
+    assert pic.w == 10 && pic.h == 5
+    assert pic.mask.len() == 0
+}
+
+test "render_pdf emits a valid one-page PDF with metadata" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let pages = [Page { ops: [] }]
+        let pdf = render_pdf(pages, 59500, 84200, [], "Hello")
+        assert ft_starts_with(pdf, std.bytes.of_str("%PDF-1.4"))
+        assert ft_ends_with(pdf, std.bytes.of_str("%%EOF"))
+        assert ft_contains(pdf, std.bytes.of_str("/MediaBox[0 0 595 842 ]"))
+        assert ft_contains(pdf, std.bytes.of_str("/Producer(Etch)"))
+        assert ft_contains(pdf, std.bytes.of_str("/Title<FEFF00480065006C006C006F>"))
+        assert ft_contains(pdf, std.bytes.of_str("/Count 1"))
+        assert ft_contains(pdf, std.bytes.of_str("/Kids[6 0 R ]"))
+        assert ft_contains(pdf, std.bytes.of_str("/BaseFont/Helvetica/Encoding/WinAnsiEncoding"))
+        assert ft_contains(pdf, std.bytes.of_str("/BaseFont/Helvetica-Bold/Encoding/WinAnsiEncoding"))
+        assert ft_contains(pdf, std.bytes.of_str("xref\n0 8\n"))
+        assert ft_contains(pdf, std.bytes.of_str("trailer<</Size 8/Root 1 0 R/Info 5 0 R>>"))
+        assert ft_contains(pdf, std.bytes.of_str("startxref\n"))
+        assert !ft_contains(pdf, std.bytes.of_str("/XObject"))
+        let s = ft_content_stream(pdf, 0)?
+        assert s.len() == 0
+    }
+}
+
+test "xref table offsets and trailer point at real objects" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let pages = [Page { ops: [] }, Page { ops: [] }]
+        let pdf = render_pdf(pages, 59500, 84200, [], "")
+        let xref_marker = std.bytes.of_str("xref\n0 ")
+        let xref_at = ft_find(pdf, xref_marker, 0)
+        assert xref_at != FT_NOT_FOUND
+        let (size, after) = ft_read_u64(pdf, xref_at + xref_marker.len())
+        assert size == 10u64
+        let entries = after + 1
+        for k in 1u64..10u64 {
+            let entry = entries + 20 + (k - 1) * 20
+            let (off, _) = ft_read_u64(pdf, entry)
+            let exp = std.bytes.Bytes.new()
+            exp.push_u64(k)
+            exp.push_str(" 0 obj\n")
+            assert ft_starts_at(pdf, off, exp.view_of())
+        }
+        let sx_marker = std.bytes.of_str("startxref\n")
+        let sx = ft_find(pdf, sx_marker, 0)
+        let (xref_off, eof_at) = ft_read_u64(pdf, sx + sx_marker.len())
+        assert xref_off == xref_at
+        assert ft_starts_at(pdf, eof_at, std.bytes.of_str("\n%%EOF"))
+        assert ft_ends_with(pdf, std.bytes.of_str("%%EOF"))
+    }
+}
+
+test "title is encoded as UTF-16BE hex and empty titles are omitted" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let pages = [Page { ops: [] }]
+        let pdf = render_pdf(pages, 61200, 79200, [], "A€😀")
+        assert ft_contains(pdf, std.bytes.of_str("/Title<FEFF004120ACD83DDE00>"))
+        assert ft_contains(pdf, std.bytes.of_str("/MediaBox[0 0 612 792 ]"))
+        let empty = render_pdf(pages, 61200, 79200, [], "")
+        assert !ft_contains(empty, std.bytes.of_str("/Title"))
+    }
+}
+
+test "text ops escape parentheses and backslashes and convert coordinates" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let t = Name.of("a(b)c\\d")
+        let ops: Vec<Op> = [
+            Op.Text { x: 1000, y: 2000, text: t.printed(), style: TextStyle { bold: true, size: 1200 }, color: INK },
+        ]
+        let pages = [Page { ops: move ops }]
+        let pdf = render_pdf(pages, 59500, 84200, [], "")
+        let s = ft_content_stream(pdf, 0)?
+        assert ft_contains(s, std.bytes.of_str("BT "))
+        assert ft_contains(s, std.bytes.of_str("/B 12 Tf"))
+        assert ft_contains(s, std.bytes.of_str("1 0 0 1 10 810 Tm"))
+        assert ft_contains(s, std.bytes.of_str(r#"(a\(b\)c\\d)Tj"#))
+    }
+}
+
+test "rect, pill, text and image ops render in order" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let pixels: Vec<u8> = [255u8 for _ in 0..8]
+        let png = image.png_encode(image.Image { w: 2, h: 1, pixels: move pixels })?
+        let pictures = [load_picture(png, 100u32, 100u32)?]
+        let ops: Vec<Op> = [
+            Op.Rect { x: 3600, y: 3600, w: 10000, h: 2000, color: RED },
+            Op.Pill { x: 5000, y: 6000, w: 4000, h: 1240, color: GREEN },
+            Op.Text { x: 100, y: 100, text: Name.of("Hi").printed(), style: TextStyle { bold: false, size: 1000 }, color: BLUE },
+            Op.Image { x: 100, y: 200, w: 200, h: 100, picture: 0 },
+        ]
+        let pages = [Page { ops: move ops }]
+        let pdf = render_pdf(pages, 59500, 84200, pictures, "T")
+        assert ft_contains(pdf, std.bytes.of_str("/XObject<</I0 8 0 R>>"))
+        assert ft_contains(pdf, std.bytes.of_str("8 0 obj\n<</Type/XObject/Subtype/Image/BitsPerComponent 8/Width 2/Height 1/ColorSpace/DeviceRGB/Filter/FlateDecode"))
+        let s = ft_content_stream(pdf, 0)?
+        assert ft_contains(s, std.bytes.of_str("36 786 100 20 re f"))
+        assert ft_contains(s, std.bytes.of_str("q 1 J 12.4 w"))
+        assert ft_contains(s, std.bytes.of_str("56.2 775.8 m 83.8 775.8 l S Q"))
+        assert ft_contains(s, std.bytes.of_str("/R 10 Tf 1 0 0 1 1 831 Tm (Hi)Tj"))
+        assert ft_contains(s, std.bytes.of_str("q 2 0 0 1 1 839 cm /I0 Do Q"))
+        let ri = ft_find(s, std.bytes.of_str("re f"), 0)
+        let pi = ft_find(s, std.bytes.of_str("1 J"), 0)
+        let ti = ft_find(s, std.bytes.of_str("/R 10 Tf"), 0)
+        let ii = ft_find(s, std.bytes.of_str("/I0 Do"), 0)
+        assert ri != FT_NOT_FOUND && pi != FT_NOT_FOUND && ti != FT_NOT_FOUND && ii != FT_NOT_FOUND
+        assert ri < pi && pi < ti && ti < ii
+    }
+}
+
+test "pdf embeds smask and jpeg pictures as XObjects" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let px: Vec<u8> = []
+        for i in 0u64..4u64 {
+            px.push(255u8)
+            px.push(0u8)
+            px.push(0u8)
+            px.push(if i == 0 { 0u8 } else { 255u8 })
+        }
+        let png = image.png_encode(image.Image { w: 2, h: 2, pixels: move px })?
+        let alpha_pic = load_picture(png, 100u32, 100u32)?
+        let jp: Vec<u8> = [255u8 for _ in 0..64]
+        let jpg = image.jpeg_encode(image.Image { w: 4, h: 4, pixels: move jp }, 80u32)?
+        let jpeg_pic = load_picture(jpg, 100u32, 100u32)?
+        let pictures = [alpha_pic, jpeg_pic]
+        let ops: Vec<Op> = [
+            Op.Image { x: 0, y: 0, w: 100, h: 100, picture: 0 },
+            Op.Image { x: 0, y: 0, w: 100, h: 100, picture: 1 },
+        ]
+        let pages = [Page { ops: move ops }]
+        let pdf = render_pdf(pages, 59500, 84200, pictures, "")
+        // Objects: 1..5 fixed, 6 page, 7 content, 8 image+mask, 9 mask, 10 jpeg.
+        assert ft_contains(pdf, std.bytes.of_str("/XObject<</I0 8 0 R/I1 10 0 R>>"))
+        assert ft_contains(pdf, std.bytes.of_str("/SMask 9 0 R"))
+        assert ft_contains(pdf, std.bytes.of_str("/Filter/DCTDecode"))
+        assert ft_contains(pdf, std.bytes.of_str("xref\n0 11\n"))
+        let s = ft_content_stream(pdf, 0)?
+        assert ft_contains(s, std.bytes.of_str("cm /I0 Do Q"))
+        assert ft_contains(s, std.bytes.of_str("cm /I1 Do Q"))
+    }
+}
+
+test "multi-page PDFs are deterministic across batched rendering" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let pages = [
+            ft_rect_page(1), ft_rect_page(2), ft_rect_page(3), ft_rect_page(4),
+            ft_rect_page(5), ft_rect_page(6), ft_rect_page(7), ft_rect_page(8),
+            ft_rect_page(9), ft_rect_page(10), ft_rect_page(11), ft_rect_page(12),
+        ]
+        let a = render_pdf(pages, 59500, 84200, [], "Doc")
+        let b = render_pdf(pages, 59500, 84200, [], "Doc")
+        assert same(a, b)
+        assert ft_contains(a, std.bytes.of_str("/Count 12"))
+        assert ft_contains(a, std.bytes.of_str("/Kids[6 0 R 8 0 R 10 0 R"))
+        let s = ft_content_stream(a, 11)?
+        assert ft_contains(s, std.bytes.of_str("36 796 120 10 re f"))
+        let sx_marker = std.bytes.of_str("startxref\n")
+        let sx = ft_find(a, sx_marker, 0)
+        let (xref_off, _) = ft_read_u64(a, sx + sx_marker.len())
+        assert ft_starts_at(a, xref_off, std.bytes.of_str("xref\n0 "))
+    }
+}

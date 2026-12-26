@@ -1,0 +1,11 @@
+namespace etch
+
+const USAGE: str = "usage: etch INPUT.json [-o OUT.pdf] [--logo IMAGE] [--color COLOR] [--size a4|letter] [--landscape] [--validate]"
+
+/// Minimal placeholder until the CLI issue (#8) implements the full interface.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.sys.Stdio.eprintln(USAGE)
+        2u8
+    }
+}

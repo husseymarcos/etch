@@ -1,0 +1,69 @@
+namespace etch
+
+@derive(Copy, Eq, Show)
+pub struct Color { pub r: u8, pub g: u8, pub b: u8 }
+
+pub const RED: Color = Color { r: 197u8, g: 32u8, b: 58u8 }
+pub const GREEN: Color = Color { r: 0u8, g: 123u8, b: 89u8 }
+pub const BLUE: Color = Color { r: 0u8, g: 98u8, b: 239u8 }
+pub const AMBER: Color = Color { r: 167u8, g: 94u8, b: 8u8 }
+pub const PURPLE: Color = Color { r: 81u8, g: 70u8, b: 164u8 }
+pub const TEAL: Color = Color { r: 14u8, g: 116u8, b: 144u8 }
+pub const PINK: Color = Color { r: 190u8, g: 24u8, b: 93u8 }
+pub const GRAY: Color = Color { r: 93u8, g: 108u8, b: 132u8 }
+pub const NAVY: Color = Color { r: 16u8, g: 36u8, b: 78u8 }
+pub const INK: Color = Color { r: 33u8, g: 43u8, b: 64u8 }
+pub const WHITE: Color = Color { r: 255u8, g: 255u8, b: 255u8 }
+
+/// A name (`red`, `green`, `blue`, `amber`, `purple`, `teal`, `pink`, `gray`,
+/// `navy`) or a hex color (`#c5203a`, `#fff`; the `#` is optional).
+pub fn Color.parse(text: str) -> Option<Color> {
+    if text == "red" { return .Some(RED) }
+    if text == "green" { return .Some(GREEN) }
+    if text == "blue" { return .Some(BLUE) }
+    if text == "amber" { return .Some(AMBER) }
+    if text == "purple" { return .Some(PURPLE) }
+    if text == "teal" { return .Some(TEAL) }
+    if text == "pink" { return .Some(PINK) }
+    if text == "gray" { return .Some(GRAY) }
+    if text == "navy" { return .Some(NAVY) }
+    let digits: Vec<u8> = []
+    let bytes = std.bytes.of_str(text)
+    for i in 0u64..bytes.len() {
+        let c = bytes[i]
+        if c == '#' && i == 0 { continue }
+        if c >= '0' && c <= '9' { digits.push(c - 48u8) }
+        else if c >= 'a' && c <= 'f' { digits.push(c - 87u8) }
+        else if c >= 'A' && c <= 'F' { digits.push(c - 55u8) }
+        else { return .None }
+    }
+    if digits.len() == 3 {
+        return .Some(Color { r: digits[0] * 17u8, g: digits[1] * 17u8, b: digits[2] * 17u8 })
+    }
+    if digits.len() != 6 { return .None }
+    .Some(Color { r: digits[0] * 16u8 + digits[1], g: digits[2] * 16u8 + digits[3], b: digits[4] * 16u8 + digits[5] })
+}
+
+/// Perceived brightness, 0 to 255.
+pub fn Color.luma(c: Color) -> u32 {
+    (c.r.to_u32() * 299 + c.g.to_u32() * 587 + c.b.to_u32() * 114) / 1000
+}
+
+/// `percent` of the color over white.
+pub fn Color.tint(c: Color, percent: u32) -> Color {
+    Color { r: tint_part(c.r, percent), g: tint_part(c.g, percent), b: tint_part(c.b, percent) }
+}
+
+priv fn tint_part(v: u8, percent: u32) -> u8 { ((v.to_u32() * percent + 255 * (100 - percent)) / 100).to_u8() }
+
+/// The color, darkened until text in it reads well on white or on its own tint.
+pub fn Color.readable(c: Color) -> Color {
+    let out = c
+    while out.luma() > 106 {
+        out = Color { r: (out.r.to_u32() * 9 / 10).to_u8(), g: (out.g.to_u32() * 9 / 10).to_u8(), b: (out.b.to_u32() * 9 / 10).to_u8() }
+    }
+    out
+}
+
+/// Text color for the header row, on top of `c`.
+pub fn Color.on(c: Color) -> Color { if c.luma() > 128 { INK } else { WHITE } }
