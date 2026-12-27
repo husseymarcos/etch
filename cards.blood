@@ -1,0 +1,40 @@
+namespace etch
+
+// STUB MODULE — owned by issue #6 (05 · KPI, callout, key-value blocks).
+// Replace these stubs with the real planners and tests in `cards_tests.blood`.
+// The signatures below are the shared dispatch contract documented in
+// `blocks.blood`:
+//
+//   plan_kpis(index: u64, doc: Document, ctx: LayoutCtx,
+//             space: BlockSpace, assets: Assets) -> BlockPlan fails { Error }
+//   plan_callout(... same shape ...)
+//   plan_keyvalue(... same shape ...)
+//
+// Read the block fields with `doc.blocks[index]` and emit piece-relative ops
+// using `ctx.print(...)` for text bytes.
+pub fn plan_kpis(index: u64, doc: Document, ctx: LayoutCtx, space: BlockSpace, assets: Assets) -> BlockPlan fails { Error } {
+    let _ = index
+    let _ = doc
+    let _ = ctx
+    let _ = space
+    let _ = assets
+    BlockPlan { new_page: false, pieces: [] }
+}
+
+pub fn plan_callout(index: u64, doc: Document, ctx: LayoutCtx, space: BlockSpace, assets: Assets) -> BlockPlan fails { Error } {
+    let _ = index
+    let _ = doc
+    let _ = ctx
+    let _ = space
+    let _ = assets
+    BlockPlan { new_page: false, pieces: [] }
+}
+
+pub fn plan_keyvalue(index: u64, doc: Document, ctx: LayoutCtx, space: BlockSpace, assets: Assets) -> BlockPlan fails { Error } {
+    let _ = index
+    let _ = doc
+    let _ = ctx
+    let _ = space
+    let _ = assets
+    BlockPlan { new_page: false, pieces: [] }
+}

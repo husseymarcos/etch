@@ -1,0 +1,733 @@
+namespace etch
+
+// ── Page layout tokens ──────────────────────────────────────────────────────
+// Every length is an integer in hundredths of a point (100 = 1pt), with a
+// top-down origin (x right, y down).
+
+pub const MARGIN: i64 = 3600
+pub const BLOCK_GAP: i64 = 1400
+pub const FOOTER_ZONE: i64 = 3000
+
+/// Brand logo box at the top right of the first page.
+pub const LOGO_W: i64 = 14000
+pub const LOGO_H: i64 = 4200
+/// Horizontal gap between the first-page title column and the brand logo.
+pub const HEAD_GAP: i64 = 1400
+/// First-page accent rule: 10pt below the header, 2pt tall, 14pt below.
+pub const HEAD_RULE_GAP: i64 = 1000
+pub const HEAD_RULE_H: i64 = 200
+pub const HEAD_RULE_AFTER: i64 = 1400
+
+/// Continuation page running header: 8pt above a 1pt rule, 12pt below.
+pub const RUNNING_RULE_GAP: i64 = 800
+pub const RUNNING_RULE_H: i64 = 100
+pub const RUNNING_RULE_AFTER: i64 = 1200
+
+/// Vertical footer placement below the content area.
+pub const FOOTER_TOP_GAP: i64 = 800
+
+// ── Typography (hundredths of a point) ─────────────────────────────────────
+
+pub const TITLE: TextStyle = TextStyle { bold: true, size: 2000 }
+pub const SUBTITLE: TextStyle = TextStyle { bold: false, size: 1050 }
+pub const RUNNING: TextStyle = TextStyle { bold: true, size: 800 }
+pub const BLOCK_TITLE: TextStyle = TextStyle { bold: true, size: 1100 }
+pub const BODY: TextStyle = TextStyle { bold: false, size: 1000 }
+pub const BODY_LEADING: i64 = 1400
+pub const SMALL: TextStyle = TextStyle { bold: false, size: 800 }
+pub const SMALL_LEADING: i64 = 1100
+pub const AUDIT: TextStyle = TextStyle { bold: false, size: 700 }
+pub const KPI_VALUE: TextStyle = TextStyle { bold: true, size: 1800 }
+pub const KPI_LABEL: TextStyle = TextStyle { bold: false, size: 800 }
+pub const CALLOUT_BODY: TextStyle = TextStyle { bold: false, size: 950 }
+pub const CALLOUT_LEADING: i64 = 1300
+pub const KV_KEY: TextStyle = TextStyle { bold: false, size: 800 }
+pub const KV_VALUE: TextStyle = TextStyle { bold: false, size: 1000 }
+pub const KV_LEADING: i64 = 1400
+pub const TABLE_HEAD: TextStyle = TextStyle { bold: true, size: 850 }
+pub const TABLE_BODY: TextStyle = TextStyle { bold: false, size: 850 }
+pub const TABLE_LEADING: i64 = 1100
+pub const BADGE: TextStyle = TextStyle { bold: true, size: 750 }
+pub const BADGE_H: i64 = 1240
+pub const BADGE_PAD: i64 = 550
+
+/// Line heights for the styles without an explicit leading token in the spec.
+pub const TITLE_LEADING: i64 = 2500
+pub const SUBTITLE_LEADING: i64 = 1400
+pub const RUNNING_LEADING: i64 = 800
+pub const BLOCK_TITLE_LEADING: i64 = 1400
+/// Gap between a block title and its body for non-text blocks and text blocks.
+pub const BLOCK_TITLE_GAP: i64 = 600
+pub const TEXT_TITLE_GAP: i64 = 800
+
+/// Table cell padding tokens (owned by the table module, kept here with the
+/// other shared layout measurements so every block agrees).
+pub const TABLE_PAD_X: i64 = 500
+pub const TABLE_PAD_Y: i64 = 400
+
+// ── Errors ──────────────────────────────────────────────────────────────────
+
+/// Errors that stop layout, asset loading, or rendering.
+@derive(Eq, Show)
+pub enum Error {
+    /// A logo or image file could not be decoded as an image.
+    BadImage { path: str }
+    /// A table has so many columns that one is squeezed below about one em.
+    TooManyColumns
+    /// An atomic block (or a single table/key-value row) is taller than a
+    /// fresh continuation page.
+    BlockTooLarge { index: u64 }
+    /// A file could not be read.
+    Io { path: str }
+    /// A block planner returned pieces that violate the piece bounds contract.
+    InvalidPlan { index: u64 }
+    /// The flow engine produced an op outside the page bounds (internal guard).
+    InvalidLayout
+}
+
+// ── Shared block-flow contract ──────────────────────────────────────────────
+
+/// Room available to the next block: remaining height on the current page
+/// (after the inter-block gap when one applies) versus the content height of a
+/// fresh continuation page.
+@derive(Copy, Eq, Show)
+pub struct BlockSpace {
+    pub current: i64
+    pub fresh: i64
+}
+
+/// One placed fragment of a block. Op coordinates are relative to the piece's
+/// top-left corner: x is in [0, content_w], y is in [0, height].
+pub struct BlockPiece {
+    pub height: i64
+    pub ops: Vec<Op>
+}
+
+/// A planner's answer for one block. When `new_page` is true and the current
+/// page already has content the flow engine breaks to a fresh continuation
+/// page before placing piece 0. Piece 0 must fit the current page's remaining
+/// room when `new_page` is false (else the fresh continuation page capacity);
+/// every later piece starts a fresh continuation page at content top and must
+/// fit it.
+pub struct BlockPlan {
+    pub new_page: bool
+    pub pieces: Vec<BlockPiece>
+}
+
+/// A user string pre-converted to WinAnsi bytes. `flow_document` fills a sorted
+/// list of these into `Assets.texts` before planning. Block planners build
+/// `Op.Text` slices from `ctx.print(s)`; the flow engine copies each final text
+/// run into the caller-owned `Assets` store before returning pages, so pages
+/// stay valid for as long as `Assets` lives.
+pub struct TextEntry {
+    pub raw: str
+    pub printed: Vec<u8>
+}
+
+/// Loaded pictures plus the internal text stores populated by
+/// `flow_document`. Code that constructs `Assets` by hand only needs the first
+/// three fields; `texts` and `copied` default to empty.
+pub struct Assets {
+    pub pictures: Vec<Picture>
+    /// Picture index for the brand logo, when present.
+    pub logo: Option<u64>
+    /// Indexed by block index; `.Some(picture index)` for Image blocks.
+    pub image_slots: Vec<Option<u64>>
+    /// Internal: sorted printed strings used while planning. Leave default.
+    pub texts: Vec<TextEntry> = []
+    /// Internal: final page text arena (all printed runs concatenated) owned by
+    /// the returned pages. Leave default.
+    pub copied: Vec<u8> = []
+}
+
+/// Context handed to block planners. The first two fields are the stable
+/// contract; the rest are geometry helpers populated by `flow_document`.
+@derive(Copy)
+pub struct LayoutCtx {
+    /// Width of the content column (`page_w - 2 * MARGIN`).
+    pub content_w: i64
+    /// Document brand / accent color.
+    pub accent: Color
+    pub page_w: i64 = 0
+    pub page_h: i64 = 0
+    /// Content height of a fresh continuation page.
+    pub fresh: i64 = 0
+    /// Bottom edge of the content area (`page_h - MARGIN - FOOTER_ZONE`).
+    pub content_bottom: i64 = 0
+    /// Internal: printed strings pool (sorted by `raw`). Populated by
+    /// `prepare_texts` / `flow_document`.
+    pub texts: [TextEntry] = []
+}
+
+/// The color for a tone: neutral uses the document accent, the others use the
+/// fixed semantic palette. Call `.readable()` where the color is text on a
+/// light background or tint.
+pub fn tone_color(tone: Tone, accent: Color) -> Color {
+    match tone {
+        .Neutral => accent,
+        .Positive => GREEN,
+        .Negative => RED,
+        .Warning => AMBER,
+    }
+}
+
+// ── Geometry helpers ────────────────────────────────────────────────────────
+
+pub fn page_dimensions(spec: PageSpec) -> (i64, i64) {
+    let (w, h): (i64, i64) = match spec.size {
+        .A4 => (59500i64, 84200i64),
+        .Letter => (61200i64, 79200i64),
+    }
+    if spec.landscape { (h, w) } else { (w, h) }
+}
+
+pub fn content_width(page_w: i64) -> i64 { page_w - 2 * MARGIN }
+
+pub fn content_bottom(page_h: i64) -> i64 { page_h - MARGIN - FOOTER_ZONE }
+
+/// Top of the content area on continuation pages (below the running header).
+pub fn continuation_content_top() -> i64 {
+    MARGIN + RUNNING_LEADING + RUNNING_RULE_GAP + RUNNING_RULE_H + RUNNING_RULE_AFTER
+}
+
+pub fn continuation_capacity(page_h: i64) -> i64 {
+    content_bottom(page_h) - continuation_content_top()
+}
+
+/// Maximum printed height of an image block in a fresh continuation page.
+pub fn image_max_height(fresh_capacity: i64) -> i64 { fresh_capacity * 45 / 100 }
+
+/// Printed units (hundredths of a point) converted to pixels at 300 DPI,
+/// rounded down with a minimum of one pixel.
+pub fn max_pixels(units: i64) -> u32 {
+    let v = if units <= 0 { 0i64 } else { units * 300 / 7200 }
+    if v < 1 { 1u32 } else { v.to_u32() }
+}
+
+// ── Text lookup and block-title helper ──────────────────────────────────────
+
+/// Looks up the pre-converted printed bytes for `s`. Strings from a document
+/// are always in the pool filled by `flow_document` / `prepare_texts`; a
+/// string that is not in the pool prints as nothing.
+pub fn LayoutCtx.print(c: LayoutCtx, s: str) -> Printed {
+    let lo = 0u64
+    let hi = c.texts.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c.texts[mid].raw == s {
+            return Printed { bytes: c.texts[mid].printed.view_of() }
+        }
+        if c.texts[mid].raw < s {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    Printed { bytes: [] }
+}
+
+/// Plans the optional block title: wrapped at content width in `BLOCK_TITLE`
+/// and `accent.readable()`. Returns its total consumed height (including
+/// `gap` before the block body) and its piece-relative text ops starting at
+/// y = 0.
+pub fn plan_block_title(title: str, ctx: LayoutCtx, gap: i64) -> (i64, Vec<Op>) {
+    let ops: Vec<Op> = []
+    if title.is_empty() { return (0i64, move ops) }
+    let printed = ctx.print(title)
+    let spans: Vec<Span> = []
+    BLOCK_TITLE.wrap(printed, BLOCK_TITLE.em(ctx.content_w), 0, ALL_LINES, mut spans)
+    let y: i64 = 0
+    for span in spans {
+        let line = printed.line(span)
+        if span.a < span.b {
+            ops.push(Op.Text { x: 0, y: y, text: line, style: BLOCK_TITLE, color: ctx.accent.readable() })
+        }
+        y = y + BLOCK_TITLE_LEADING
+    }
+    let height = if spans.len() == 0 {
+        0i64
+    } else {
+        (spans.len() - 1).to_i64() * BLOCK_TITLE_LEADING + BLOCK_TITLE.size + gap
+    }
+    (height, move ops)
+}
+
+// ── Text interning ──────────────────────────────────────────────────────────
+
+priv fn intern_one(mut assets: Assets, mut seen: Set<str>, s: str) -> u64 {
+    if s.is_empty() { return 0u64 }
+    let name = Name.of(s)
+    let lost = name.lost
+    if !seen.contains(s) {
+        seen.insert(s.clone())
+        let text = name.text
+        assets.texts.push(TextEntry { raw: s.clone(), printed: move text })
+    }
+    lost
+}
+
+/// Converts every user-facing string of the document once (each source field
+/// occurrence counted, repeated rendering such as running headers not counted)
+/// into `assets.texts`, and sorts the pool by raw string for binary lookup.
+priv fn intern_document(doc: Document, mut assets: Assets) -> u64 {
+    let seen = Set.new<str>()
+    let lost = 0u64
+    lost += intern_one(mut assets, mut seen, doc.title)
+    lost += intern_one(mut assets, mut seen, doc.subtitle)
+    lost += intern_one(mut assets, mut seen, doc.footer.text)
+    lost += intern_one(mut assets, mut seen, doc.footer.audit)
+    for block in doc.blocks {
+        match block {
+            .Text { title, text } => {
+                lost += intern_one(mut assets, mut seen, title)
+                lost += intern_one(mut assets, mut seen, text)
+            },
+            .Kpis { title, items } => {
+                lost += intern_one(mut assets, mut seen, title)
+                for item in items {
+                    lost += intern_one(mut assets, mut seen, item.label)
+                    lost += intern_one(mut assets, mut seen, item.value)
+                }
+            },
+            .Callout { title, body, .. } => {
+                lost += intern_one(mut assets, mut seen, title)
+                lost += intern_one(mut assets, mut seen, body)
+            },
+            .KeyValue { title, items, .. } => {
+                lost += intern_one(mut assets, mut seen, title)
+                for item in items {
+                    lost += intern_one(mut assets, mut seen, item.key)
+                    lost += intern_one(mut assets, mut seen, item.value)
+                }
+            },
+            .Table { title, columns, rows, .. } => {
+                lost += intern_one(mut assets, mut seen, title)
+                for column in columns { lost += intern_one(mut assets, mut seen, column) }
+                for row in rows {
+                    for cell in row { lost += intern_one(mut assets, mut seen, cell) }
+                }
+            },
+            .Image { caption, .. } => {
+                lost += intern_one(mut assets, mut seen, caption)
+            },
+        }
+    }
+    // Ellipsis used by running headers and footer truncation; never counted as
+    // lost because it is generated by the layout engine.
+    let _ = intern_one(mut assets, mut seen, "...")
+    assets.texts.sort_by { a, b => std.text.cmp(a.raw, b.raw) }
+    lost
+}
+
+/// Interns every user-facing string of `doc` into `assets.texts` and returns
+/// the lost-character count. `flow_document` calls this automatically; direct
+/// block-planner tests can call it once and then build a ctx with `layout_ctx`.
+pub fn prepare_texts(doc: Document, mut assets: Assets) -> u64 {
+    assets.texts.clear()
+    intern_document(doc, mut assets)
+}
+
+/// Builds a `LayoutCtx` for `doc` whose text pool borrows `assets.texts` (call
+/// `prepare_texts` first when invoking block planners directly).
+pub fn layout_ctx(doc: Document, assets: Assets) -> LayoutCtx {
+    let (page_w, page_h) = page_dimensions(doc.page)
+    let cw = content_width(page_w)
+    let bottom = content_bottom(page_h)
+    let fresh = bottom - continuation_content_top()
+    let texts = assets.texts.view_of()
+    LayoutCtx {
+        content_w: cw,
+        accent: doc.brand.color,
+        page_w: page_w,
+        page_h: page_h,
+        fresh: fresh,
+        content_bottom: bottom,
+        texts: texts,
+    }
+}
+
+// ── Truncation helper ───────────────────────────────────────────────────────
+
+@derive(Copy)
+priv struct FittedLine {
+    head: Printed
+    dots: bool
+}
+
+priv fn fit_line(t: Printed, style: TextStyle, max: i64, dots: Printed) -> FittedLine {
+    if style.measure(t) <= max {
+        return FittedLine { head: t, dots: false }
+    }
+    let dots_w = style.measure(dots)
+    if dots_w > max {
+        return FittedLine { head: Printed { bytes: t.bytes[0..0] }, dots: false }
+    }
+    let fit = 0u64
+    let i = 0u64
+    while i < t.bytes.len() {
+        let j = i + 1
+        let w = style.measure(Printed { bytes: t.bytes[0..j] })
+        if w + dots_w > max { break }
+        fit = j
+        i = j
+    }
+    FittedLine { head: Printed { bytes: t.bytes[0..fit] }, dots: true }
+}
+
+// ── Draft pages (owned staging between planning and final pages) ───────────
+
+/// An op whose text bytes are staged in a flat owned list. Staging avoids
+/// carrying borrows from planner return values into the final pages: the flow
+/// copies every text run once, moves the owned buffers into `Assets.copied`,
+/// and then builds the final `Page` ops directly from that caller-owned store.
+@derive(Copy)
+priv enum DraftOp {
+    Rect { x: i64, y: i64, w: i64, h: i64, color: Color }
+    Pill { x: i64, y: i64, w: i64, h: i64, color: Color }
+    Text { x: i64, y: i64, bytes_index: u64, style: TextStyle, color: Color }
+    Image { x: i64, y: i64, w: i64, h: i64, picture: u64 }
+}
+
+priv struct DraftPage {
+    ops: Vec<DraftOp>
+}
+
+priv fn push_text(mut texts: Vec<Vec<u8>>, t: Printed) -> u64 {
+    let idx = texts.len()
+    texts.push(t.bytes.to_vec())
+    idx
+}
+
+priv fn push_fitted_draft(mut ops: Vec<DraftOp>, mut texts: Vec<Vec<u8>>, t: Printed, style: TextStyle, color: Color, x: i64, y: i64, max: i64, dots: Printed) {
+    let fit = fit_line(t, style, max, dots)
+    if fit.head.bytes.len() > 0 {
+        let idx = push_text(mut texts, fit.head)
+        ops.push(DraftOp.Text { x: x, y: y, bytes_index: idx, style: style, color: color })
+    }
+    if fit.dots {
+        let idx = push_text(mut texts, dots)
+        ops.push(DraftOp.Text { x: x + style.measure(fit.head), y: y, bytes_index: idx, style: style, color: color })
+    }
+}
+
+priv fn logo_box(assets: Assets) -> (bool, u64, i64, i64) {
+    match assets.logo {
+        .Some(idx) => {
+            if idx >= assets.pictures.len() { return (false, 0u64, 0i64, 0i64) }
+            let pic = assets.pictures[idx]
+            let pw = pic.w.to_i64()
+            let ph = pic.h.to_i64()
+            if pw <= 0 || ph <= 0 { return (false, 0u64, 0i64, 0i64) }
+            let logo_h = LOGO_H
+            let logo_w = LOGO_H * pw / ph
+            if logo_w > LOGO_W {
+                logo_w = LOGO_W
+                logo_h = LOGO_W * ph / pw
+            }
+            (true, idx, logo_w, logo_h)
+        },
+        .None => (false, 0u64, 0i64, 0i64),
+    }
+}
+
+priv fn first_header(doc: Document, ctx: LayoutCtx, assets: Assets, mut texts: Vec<Vec<u8>>) -> (Vec<DraftOp>, i64) {
+    let (has_logo, logo_idx, logo_w, logo_h) = logo_box(assets)
+    let width = ctx.content_w
+    if has_logo {
+        width = width - logo_w - HEAD_GAP
+        if width < 1000 { width = 1000 }
+    }
+    let ops: Vec<DraftOp> = []
+    let y = MARGIN
+    let bottom = MARGIN
+    if !doc.title.is_empty() {
+        let printed = ctx.print(doc.title)
+        let spans: Vec<Span> = []
+        TITLE.wrap(printed, TITLE.em(width), 0, ALL_LINES, mut spans)
+        for span in spans {
+            let line = printed.line(span)
+            if span.a < span.b {
+                let idx = push_text(mut texts, line)
+                ops.push(DraftOp.Text { x: MARGIN, y: y, bytes_index: idx, style: TITLE, color: ctx.accent.readable() })
+            }
+            bottom = y + TITLE.size
+            y = y + TITLE_LEADING
+        }
+    }
+    if !doc.subtitle.is_empty() {
+        let printed = ctx.print(doc.subtitle)
+        let spans: Vec<Span> = []
+        SUBTITLE.wrap(printed, SUBTITLE.em(width), 0, ALL_LINES, mut spans)
+        for span in spans {
+            let line = printed.line(span)
+            if span.a < span.b {
+                let idx = push_text(mut texts, line)
+                ops.push(DraftOp.Text { x: MARGIN, y: y, bytes_index: idx, style: SUBTITLE, color: GRAY })
+            }
+            bottom = y + SUBTITLE.size
+            y = y + SUBTITLE_LEADING
+        }
+    }
+    let text_h = bottom - MARGIN
+    let header_h: i64 = if has_logo && logo_h > text_h { logo_h } else { text_h }
+    if has_logo {
+        ops.push(DraftOp.Image {
+            x: ctx.page_w - MARGIN - logo_w,
+            y: MARGIN,
+            w: logo_w,
+            h: logo_h,
+            picture: logo_idx,
+        })
+    }
+    let rule_y: i64 = MARGIN + header_h + HEAD_RULE_GAP
+    ops.push(DraftOp.Rect { x: MARGIN, y: rule_y, w: ctx.content_w, h: HEAD_RULE_H, color: ctx.accent })
+    let top = rule_y + HEAD_RULE_H + HEAD_RULE_AFTER
+    (ops, top)
+}
+
+priv fn continuation_page(doc: Document, ctx: LayoutCtx, mut texts: Vec<Vec<u8>>) -> DraftPage {
+    let ops: Vec<DraftOp> = []
+    let printed = ctx.print(doc.title)
+    let dots = ctx.print("...")
+    let fit = fit_line(printed, RUNNING, ctx.content_w, dots)
+    let color = ctx.accent.readable()
+    if fit.head.bytes.len() > 0 {
+        let idx = push_text(mut texts, fit.head)
+        ops.push(DraftOp.Text { x: MARGIN, y: MARGIN, bytes_index: idx, style: RUNNING, color: color })
+    }
+    if fit.dots {
+        let idx = push_text(mut texts, dots)
+        ops.push(DraftOp.Text {
+            x: MARGIN + RUNNING.measure(fit.head),
+            y: MARGIN,
+            bytes_index: idx,
+            style: RUNNING,
+            color: color,
+        })
+    }
+    let rule_y = MARGIN + RUNNING_LEADING + RUNNING_RULE_GAP
+    ops.push(DraftOp.Rect { x: MARGIN, y: rule_y, w: ctx.content_w, h: RUNNING_RULE_H, color: ctx.accent })
+    DraftPage { ops: move ops }
+}
+
+priv fn validate_piece(index: u64, piece: BlockPiece, content_w: i64) fails { Error } {
+    if piece.height < 0 { fail Error.InvalidPlan { index: index } }
+    for op in piece.ops {
+        match op {
+            .Rect { x, y, w, h, .. } | .Pill { x, y, w, h, .. } | .Image { x, y, w, h, .. } => {
+                if x < 0 || y < 0 || w < 0 || h < 0 || x + w > content_w || y + h > piece.height {
+                    fail Error.InvalidPlan { index: index }
+                }
+            },
+            .Text { x, y, text, style, .. } => {
+                let w = style.measure(text)
+                if x < 0 || y < 0 || x + w > content_w || y + style.size > piece.height {
+                    fail Error.InvalidPlan { index: index }
+                }
+            },
+        }
+    }
+}
+
+/// Copies one piece's ops into `drafts[page_index]` at absolute position y0,
+/// staging text bytes in `texts`.
+priv fn draft_piece(mut drafts: Vec<DraftPage>, page_index: u64, piece: BlockPiece, mut texts: Vec<Vec<u8>>, y0: i64) {
+    for op in piece.ops {
+        match op {
+            .Rect { x, y, w, h, color } => {
+                drafts[page_index].ops.push(DraftOp.Rect { x: x + MARGIN, y: y + y0, w: w, h: h, color: color })
+            },
+            .Pill { x, y, w, h, color } => {
+                drafts[page_index].ops.push(DraftOp.Pill { x: x + MARGIN, y: y + y0, w: w, h: h, color: color })
+            },
+            .Text { x, y, text, style, color } => {
+                let idx = push_text(mut texts, text)
+                drafts[page_index].ops.push(DraftOp.Text {
+                    x: x + MARGIN,
+                    y: y + y0,
+                    bytes_index: idx,
+                    style: style,
+                    color: color,
+                })
+            },
+            .Image { x, y, w, h, picture } => {
+                drafts[page_index].ops.push(DraftOp.Image {
+                    x: x + MARGIN,
+                    y: y + y0,
+                    w: w,
+                    h: h,
+                    picture: picture,
+                })
+            },
+        }
+    }
+}
+
+priv fn draft_op_in_page(op: DraftOp, texts: [Vec<u8>], page_w: i64, page_h: i64) -> bool {
+    match op {
+        .Rect { x, y, w, h, .. } | .Pill { x, y, w, h, .. } | .Image { x, y, w, h, .. } => {
+            x >= 0 && y >= 0 && w >= 0 && h >= 0 && x + w <= page_w && y + h <= page_h
+        },
+        .Text { x, y, bytes_index, style, .. } => {
+            if bytes_index >= texts.len() { return false }
+            let raw: [u8] = texts[bytes_index].view_of()
+            let w = style.measure(Printed { bytes: raw })
+            x >= 0 && y >= 0 && x + w <= page_w && y + style.size <= page_h
+        },
+    }
+}
+
+/// Plans every block and builds owned draft pages plus the flat list of text
+/// buffers. No borrow of `assets` escapes this function.
+priv fn draft_document(doc: Document, assets: Assets) -> (Vec<DraftPage>, Vec<Vec<u8>>, u64) fails { Error } {
+    let ctx = layout_ctx(doc, assets)
+    let (page_w, page_h) = page_dimensions(doc.page)
+    let cw = ctx.content_w
+    let bottom = ctx.content_bottom
+    let cont_top = continuation_content_top()
+    let fresh = ctx.fresh
+
+    let texts: Vec<Vec<u8>> = []
+    let (header_ops, first_top) = first_header(doc, ctx, assets, mut texts)
+    let drafts: Vec<DraftPage> = [DraftPage { ops: move header_ops }]
+    let is_cont: Vec<bool> = [false]
+    let cur = 0u64
+    let content_y = first_top
+    let blocks_here = 0u64
+
+    for index in 0u64..doc.blocks.len() {
+        let gap = if blocks_here > 0 { BLOCK_GAP } else { 0i64 }
+        let next_top = content_y + gap
+        let current = bottom - next_top
+        if current < 0 { current = 0i64 }
+        let space = BlockSpace { current: current, fresh: fresh }
+        let plan = plan_block(index, doc, ctx, space, assets)?
+        if plan.pieces.len() == 0 { continue }
+
+        let new_page_flag: bool = plan.new_page
+        let start_new = new_page_flag
+        if start_new && is_cont[cur] && blocks_here == 0 { start_new = false }
+        if start_new {
+            drafts.push(continuation_page(doc, ctx, mut texts))
+            is_cont.push(true)
+            cur = drafts.len() - 1
+            content_y = cont_top
+            blocks_here = 0
+        }
+
+        for k in 0u64..plan.pieces.len() {
+            let piece = plan.pieces[k]
+            let h: i64 = piece.height
+            if h < 0 { fail Error.InvalidPlan { index: index } }
+            if k == 0 {
+                if new_page_flag {
+                    if h > fresh { fail Error.BlockTooLarge { index: index } }
+                } else if h > space.current {
+                    fail Error.InvalidPlan { index: index }
+                }
+                validate_piece(index, piece, cw)?
+                let gap0 = if blocks_here > 0 { BLOCK_GAP } else { 0i64 }
+                let y0 = content_y + gap0
+                if y0 + h > bottom { fail Error.InvalidPlan { index: index } }
+                draft_piece(mut drafts, cur, piece, mut texts, y0)
+                content_y = y0 + h
+                blocks_here = blocks_here + 1
+            } else {
+                if h > fresh { fail Error.BlockTooLarge { index: index } }
+                validate_piece(index, piece, cw)?
+                drafts.push(continuation_page(doc, ctx, mut texts))
+                is_cont.push(true)
+                cur = drafts.len() - 1
+                content_y = cont_top
+                blocks_here = 0
+                if content_y + h > bottom { fail Error.InvalidPlan { index: index } }
+                draft_piece(mut drafts, cur, piece, mut texts, content_y)
+                content_y = content_y + h
+                blocks_here = 1
+            }
+        }
+    }
+
+    let n_pages = drafts.len()
+    let dots = ctx.print("...")
+    let footer_y = bottom + FOOTER_TOP_GAP
+    let half = cw / 2
+    for k in 0u64..n_pages {
+        if !doc.footer.text.is_empty() {
+            push_fitted_draft(mut drafts[k].ops, mut texts, ctx.print(doc.footer.text), SMALL, GRAY, MARGIN, footer_y, half, dots)
+        }
+        if !doc.footer.audit.is_empty() {
+            push_fitted_draft(mut drafts[k].ops, mut texts, ctx.print(doc.footer.audit), AUDIT, GRAY, MARGIN, footer_y + SMALL_LEADING, half, dots)
+        }
+        if doc.footer.page_numbers {
+            let label = "Page ${k + 1} of $n_pages"
+            let idx = push_text(mut texts, Printed { bytes: std.bytes.of_str(label) })
+            let raw: [u8] = texts[idx].view_of()
+            let lw = SMALL.measure(Printed { bytes: raw })
+            drafts[k].ops.push(DraftOp.Text {
+                x: page_w - MARGIN - lw,
+                y: footer_y,
+                bytes_index: idx,
+                style: SMALL,
+                color: GRAY,
+            })
+        }
+    }
+
+    let text_view = texts.view_of()
+    for k in 0u64..n_pages {
+        for op in drafts[k].ops {
+            if !draft_op_in_page(op, text_view, page_w, page_h) { fail Error.InvalidLayout }
+        }
+    }
+    (drafts, texts, n_pages)
+}
+
+// ── Flow engine ─────────────────────────────────────────────────────────────
+
+/// Flows a validated document into pages: chrome, block plans, gaps, page
+/// breaks, translated piece ops, footers (after the total page count is
+/// known), and the lost-character count. Empty documents produce one page.
+///
+/// `assets` is `mut` because the flow engine fills its internal `texts` and
+/// `copied` stores; the returned pages borrow the final text buffers from
+/// `assets.copied`.
+pub fn flow_document(doc: Document, mut assets: Assets) -> (Vec<Page>, u64, u64) from { assets } fails { Error } {
+    assets.texts.clear()
+    assets.copied.clear()
+    let lost = prepare_texts(doc, mut assets)
+    let (drafts, owned_texts, n_pages) = draft_document(doc, assets)?
+    let spans: Vec<(u64, u64)> = Vec.with_capacity(owned_texts.len())
+    for v in owned_texts.view_of() {
+        let off = assets.copied.len()
+        let len = v.len()
+        assets.copied.push_bytes(v.view_of())
+        spans.push((off, len))
+    }
+    let pool = assets.copied.view_of()
+    let pages = std.Vec.filled<Page>(n_pages, Page { ops: [] })
+    for i in 0u64..n_pages {
+        let ops: Vec<Op> = Vec.with_capacity(drafts[i].ops.len())
+        for j in 0u64..drafts[i].ops.len() {
+            match drafts[i].ops[j] {
+                .Rect { x, y, w, h, color } => {
+                    ops.push(Op.Rect { x: x, y: y, w: w, h: h, color: color })
+                },
+                .Pill { x, y, w, h, color } => {
+                    ops.push(Op.Pill { x: x, y: y, w: w, h: h, color: color })
+                },
+                .Text { x, y, bytes_index, style, color } => {
+                    let off = spans[bytes_index].0
+                    let len = spans[bytes_index].1
+                    let raw: [u8] = pool[off..off + len]
+                    ops.push(Op.Text { x: x, y: y, text: Printed { bytes: raw }, style: style, color: color })
+                },
+                .Image { x, y, w, h, picture } => {
+                    ops.push(Op.Image { x: x, y: y, w: w, h: h, picture: picture })
+                },
+            }
+        }
+        pages[i] = Page { ops: move ops }
+    }
+    (pages, n_pages, lost)
+}

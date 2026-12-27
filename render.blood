@@ -1,0 +1,97 @@
+namespace etch
+
+/// The finished render: PDF bytes, page count, and lost-character count.
+pub struct Rendered {
+    pub pdf: Vec<u8>
+    pub pages: u64
+    pub lost: u64
+}
+
+/// Resolves an asset path relative to `base_dir`. Absolute paths stay as-is;
+/// empty or `.` base directories keep the path as given.
+pub fn resolve_asset_path(base_dir: str, path: str) -> str {
+    if path.starts_with("/") { return path.clone() }
+    if base_dir.is_empty() || base_dir == "." { return path.clone() }
+    if base_dir.ends_with("/") { return "${base_dir}${path}" }
+    "${base_dir}/${path}"
+}
+
+priv fn read_picture(path: str, max_w: u32, max_h: u32) -> Picture needs { std.sys.Fs } fails { Error } {
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => fail Error.Io { path: path.clone() },
+    }
+    let pic = try {
+        load_picture(bytes, max_w, max_h)?
+    } catch {
+        BadPicture { .. } => fail Error.BadImage { path: path.clone() },
+    }
+    pic
+}
+
+priv fn load_dedup(mut assets: Assets, mut paths: Vec<(str, u64)>, path: str, max_w: u32, max_h: u32) -> u64 needs { std.sys.Fs } fails { Error } {
+    for i in 0u64..paths.len() {
+        if paths[i].0 == path { return paths[i].1 }
+    }
+    let pic = read_picture(path, max_w, max_h)?
+    let idx = assets.pictures.len()
+    assets.pictures.push(move pic)
+    paths.push((path.clone(), idx))
+    idx
+}
+
+/// Loads the brand logo and all image blocks, deduping identical resolved
+/// paths. Pixel boxes are sized for 300 DPI at the printed box: the logo uses
+/// 140x42pt (583x175px); image blocks use the page content width by 45% of a
+/// fresh continuation page's content height.
+pub fn load_assets(doc: Document, base_dir: str) -> Assets needs { std.sys.Fs } fails { Error } {
+    let assets = Assets { pictures: [], logo: .None, image_slots: [] }
+    let paths: Vec<(str, u64)> = []
+    let (page_w, page_h) = page_dimensions(doc.page)
+    let logo_w_px = max_pixels(LOGO_W)
+    let logo_h_px = max_pixels(LOGO_H)
+    let image_w_px = max_pixels(content_width(page_w))
+    let image_h_px = max_pixels(image_max_height(continuation_capacity(page_h)))
+
+    if !doc.brand.logo.is_empty() {
+        let resolved = resolve_asset_path(base_dir, doc.brand.logo)
+        let idx = load_dedup(mut assets, mut paths, resolved, logo_w_px, logo_h_px)?
+        assets.logo = .Some(idx)
+    }
+
+    let slots: Vec<Option<u64>> = Vec.with_capacity(doc.blocks.len())
+    for block in doc.blocks {
+        match block {
+            .Image { src, .. } => {
+                if src.is_empty() {
+                    slots.push(.None)
+                } else {
+                    let resolved = resolve_asset_path(base_dir, src)
+                    let idx = load_dedup(mut assets, mut paths, resolved, image_w_px, image_h_px)?
+                    slots.push(.Some(idx))
+                }
+            },
+            _ => slots.push(.None),
+        }
+    }
+    assets.image_slots = move slots
+    assets
+}
+
+/// Flows the document and renders its pages to PDF bytes.
+///
+/// The flow engine fills the internal text stores of its `Assets` argument,
+/// so it works on a private copy of the picture metadata here; `render_pdf`
+/// reads the caller's original picture list while the pages are alive.
+pub fn render(doc: Document, assets: Assets) -> Rendered needs { std.tasks.Tasks } fails { Error } {
+    let local = Assets {
+        pictures: assets.pictures.clone(),
+        logo: assets.logo,
+        image_slots: assets.image_slots.clone(),
+    }
+    let (pages, count, lost) = flow_document(doc, mut local)?
+    let (width, height) = page_dimensions(doc.page)
+    let pdf = render_pdf(pages.view_of(), width, height, assets.pictures.view_of(), doc.title)
+    Rendered { pdf: pdf, pages: count, lost: lost }
+}

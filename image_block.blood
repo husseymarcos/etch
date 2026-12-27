@@ -1,0 +1,21 @@
+namespace etch
+
+// STUB MODULE — owned by issue #7 (06 · Image block).
+// Replace this stub with the full image planner (`plan_image`) and tests in
+// `image_tests.blood`. The signature below is the shared dispatch contract
+// documented in `blocks.blood`:
+//
+//   plan_image(index: u64, doc: Document, ctx: LayoutCtx,
+//              space: BlockSpace, assets: Assets) -> BlockPlan fails { Error }
+//
+// Use `assets.image_slots[index]` for the picture index and
+// `assets.pictures[pidx]` for the stored pixel dimensions; `ctx.fresh` is the
+// continuation content height (image box max height = 45% of it).
+pub fn plan_image(index: u64, doc: Document, ctx: LayoutCtx, space: BlockSpace, assets: Assets) -> BlockPlan fails { Error } {
+    let _ = index
+    let _ = doc
+    let _ = ctx
+    let _ = space
+    let _ = assets
+    BlockPlan { new_page: false, pieces: [] }
+}
