@@ -1,13 +1,4 @@
-<p align="center">
-  <img src="brand/logo.jpg" alt="Etch: a diagonal charcoal intaglio cut and diamond mark on warm archival paper" width="160" />
-</p>
-
-<h1 align="center">Etch</h1>
-
-<p align="center">
-  <strong>Turn structured JSON into branded, print-ready PDF documents, fast.</strong><br/>
-  Written in <a href="https://blood-lang.org">Blood</a>
-</p>
+![Etch](brand/readme-banner.png)
 
 ```sh
 etch examples/proposal.json -o proposal.pdf
