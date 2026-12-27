@@ -18,6 +18,15 @@ pub fn push_printed(mut out: std.bytes.Bytes, src: [u8], utf8: bool) -> u64 {
     let i = 0u64
     while i < src.len() {
         let b = src[i]
+        if b >= 32u8 && b <= 126u8 {
+            // Printable ASCII is its own WinAnsi encoding (push_char is the
+            // identity there in both modes), so copy the whole run at once.
+            let end = i + 1
+            while end < src.len() && src[end] >= 32u8 && src[end] <= 126u8 { end = end + 1 }
+            out.push_bytes(src[i..end])
+            i = end
+            continue
+        }
         if b < 128u8 || !utf8 {
             push_char(mut out, b)
             i = i + 1
@@ -254,8 +263,10 @@ pub struct Name {
 }
 
 pub fn Name.of(text: str) -> Name {
-    let out = std.bytes.Bytes.new()
     let src: [u8] = std.bytes.of_str(text)
+    // Printed output is never longer than the source bytes, so size the
+    // buffer once instead of growing it byte by byte.
+    let out = std.bytes.Bytes.with_capacity(src.len())
     let lost = push_printed(mut out, src, true)
     Name { text: std.bytes.Bytes.into_vec(move out), raw: if lost > 0 { src.to_vec() } else { [] }, lost: lost }
 }

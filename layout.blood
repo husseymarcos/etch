@@ -352,34 +352,42 @@ pub fn layout_ctx(doc: Document, assets: Assets) -> LayoutCtx {
 priv struct FittedLine {
     head: Printed
     dots: bool
+    /// Page width of `head`, measured while fitting.
+    w: i64
+    /// Page width of the dots text.
+    dots_w: i64
 }
 
 priv fn fit_line(t: Printed, style: TextStyle, max: i64, dots: Printed) -> FittedLine {
-    if style.measure(t) <= max {
-        return FittedLine { head: t, dots: false }
-    }
     let dots_w = style.measure(dots)
+    let whole = style.measure(t)
+    if whole <= max {
+        return FittedLine { head: t, dots: false, w: whole, dots_w: dots_w }
+    }
     if dots_w > max {
-        return FittedLine { head: Printed { bytes: t.bytes[0..0] }, dots: false }
+        return FittedLine { head: Printed { bytes: t.bytes[0..0] }, dots: false, w: 0i64, dots_w: dots_w }
     }
+    // Accumulate the em width byte by byte (linear) instead of re-measuring
+    // every prefix (quadratic on long titles/footers).
+    let font = if style.bold { HELVETICA_BOLD } else { HELVETICA }
+    let em = 0i64
     let fit = 0u64
-    let i = 0u64
-    while i < t.bytes.len() {
-        let j = i + 1
-        let w = style.measure(Printed { bytes: t.bytes[0..j] })
-        if w + dots_w > max { break }
-        fit = j
-        i = j
+    for i in 0u64..t.bytes.len() {
+        let next = em + font[t.bytes[i].to_u64()].to_i64()
+        if style.length(next) + dots_w > max { break }
+        em = next
+        fit = i + 1
     }
-    FittedLine { head: Printed { bytes: t.bytes[0..fit] }, dots: true }
+    FittedLine { head: Printed { bytes: t.bytes[0..fit] }, dots: true, w: style.length(em), dots_w: dots_w }
 }
 
 // ── Draft pages (owned staging between planning and final pages) ───────────
 
-/// An op whose text bytes are staged in a flat owned list. Staging avoids
-/// carrying borrows from planner return values into the final pages: the flow
-/// copies every text run once, moves the owned buffers into `Assets.copied`,
-/// and then builds the final `Page` ops directly from that caller-owned store.
+/// An op whose text bytes are staged in a flat owned arena. Staging avoids
+/// carrying borrows from planner return values into the final pages: text
+/// runs are appended to the arena (with their spans and measured widths)
+/// once, the arena moves into `Assets.copied`, and the flow builds the final
+/// `Page` ops directly from that caller-owned store.
 @derive(Copy)
 priv enum DraftOp {
     Rect { x: i64, y: i64, w: i64, h: i64, color: Color }
@@ -392,21 +400,26 @@ priv struct DraftPage {
     ops: Vec<DraftOp>
 }
 
-priv fn push_text(mut texts: Vec<Vec<u8>>, t: Printed) -> u64 {
-    let idx = texts.len()
-    texts.push(t.bytes.to_vec())
+/// Appends `t` (already measured to page width `w`) to the staging arena
+/// and returns its span index, the `bytes_index` draft text ops carry.
+priv fn push_text(mut arena: Vec<u8>, mut spans: Vec<(u64, u64)>, mut widths: Vec<i64>, t: Printed, w: i64) -> u64 {
+    let idx = spans.len()
+    let off = arena.len()
+    arena.push_bytes(t.bytes)
+    spans.push((off, t.bytes.len()))
+    widths.push(w)
     idx
 }
 
-priv fn push_fitted_draft(mut ops: Vec<DraftOp>, mut texts: Vec<Vec<u8>>, t: Printed, style: TextStyle, color: Color, x: i64, y: i64, max: i64, dots: Printed) {
+priv fn push_fitted_draft(mut ops: Vec<DraftOp>, mut arena: Vec<u8>, mut spans: Vec<(u64, u64)>, mut widths: Vec<i64>, t: Printed, style: TextStyle, color: Color, x: i64, y: i64, max: i64, dots: Printed) {
     let fit = fit_line(t, style, max, dots)
     if fit.head.bytes.len() > 0 {
-        let idx = push_text(mut texts, fit.head)
+        let idx = push_text(mut arena, mut spans, mut widths, fit.head, fit.w)
         ops.push(DraftOp.Text { x: x, y: y, bytes_index: idx, style: style, color: color })
     }
     if fit.dots {
-        let idx = push_text(mut texts, dots)
-        ops.push(DraftOp.Text { x: x + style.measure(fit.head), y: y, bytes_index: idx, style: style, color: color })
+        let idx = push_text(mut arena, mut spans, mut widths, dots, fit.dots_w)
+        ops.push(DraftOp.Text { x: x + fit.w, y: y, bytes_index: idx, style: style, color: color })
     }
 }
 
@@ -430,7 +443,7 @@ priv fn logo_box(assets: Assets) -> (bool, u64, i64, i64) {
     }
 }
 
-priv fn first_header(doc: Document, ctx: LayoutCtx, assets: Assets, mut texts: Vec<Vec<u8>>) -> (Vec<DraftOp>, i64) {
+priv fn first_header(doc: Document, ctx: LayoutCtx, assets: Assets, mut arena: Vec<u8>, mut staged: Vec<(u64, u64)>, mut widths: Vec<i64>) -> (Vec<DraftOp>, i64) {
     let (has_logo, logo_idx, logo_w, logo_h) = logo_box(assets)
     let width = ctx.content_w
     if has_logo {
@@ -447,7 +460,7 @@ priv fn first_header(doc: Document, ctx: LayoutCtx, assets: Assets, mut texts: V
         for span in spans {
             let line = printed.line(span)
             if span.a < span.b {
-                let idx = push_text(mut texts, line)
+                let idx = push_text(mut arena, mut staged, mut widths, line, TITLE.measure(line))
                 ops.push(DraftOp.Text { x: MARGIN, y: y, bytes_index: idx, style: TITLE, color: ctx.accent.readable() })
             }
             bottom = y + TITLE.size
@@ -461,7 +474,7 @@ priv fn first_header(doc: Document, ctx: LayoutCtx, assets: Assets, mut texts: V
         for span in spans {
             let line = printed.line(span)
             if span.a < span.b {
-                let idx = push_text(mut texts, line)
+                let idx = push_text(mut arena, mut staged, mut widths, line, SUBTITLE.measure(line))
                 ops.push(DraftOp.Text { x: MARGIN, y: y, bytes_index: idx, style: SUBTITLE, color: GRAY })
             }
             bottom = y + SUBTITLE.size
@@ -485,20 +498,20 @@ priv fn first_header(doc: Document, ctx: LayoutCtx, assets: Assets, mut texts: V
     (ops, top)
 }
 
-priv fn continuation_page(doc: Document, ctx: LayoutCtx, mut texts: Vec<Vec<u8>>) -> DraftPage {
+priv fn continuation_page(doc: Document, ctx: LayoutCtx, mut arena: Vec<u8>, mut spans: Vec<(u64, u64)>, mut widths: Vec<i64>) -> DraftPage {
     let ops: Vec<DraftOp> = []
     let printed = ctx.print(doc.title)
     let dots = ctx.print("...")
     let fit = fit_line(printed, RUNNING, ctx.content_w, dots)
     let color = ctx.accent.readable()
     if fit.head.bytes.len() > 0 {
-        let idx = push_text(mut texts, fit.head)
+        let idx = push_text(mut arena, mut spans, mut widths, fit.head, fit.w)
         ops.push(DraftOp.Text { x: MARGIN, y: MARGIN, bytes_index: idx, style: RUNNING, color: color })
     }
     if fit.dots {
-        let idx = push_text(mut texts, dots)
+        let idx = push_text(mut arena, mut spans, mut widths, dots, fit.dots_w)
         ops.push(DraftOp.Text {
-            x: MARGIN + RUNNING.measure(fit.head),
+            x: MARGIN + fit.w,
             y: MARGIN,
             bytes_index: idx,
             style: RUNNING,
@@ -510,7 +523,10 @@ priv fn continuation_page(doc: Document, ctx: LayoutCtx, mut texts: Vec<Vec<u8>>
     DraftPage { ops: move ops }
 }
 
-priv fn validate_piece(index: u64, piece: BlockPiece, content_w: i64) fails { Error } {
+/// Validates one piece against the piece bounds contract, appending the
+/// measured page width of each text op (in op order) to `widths` so the
+/// draft staging below never has to measure the same run twice.
+priv fn validate_piece(index: u64, piece: BlockPiece, content_w: i64, mut widths: Vec<i64>) fails { Error } {
     if piece.height < 0 { fail Error.InvalidPlan { index: index } }
     for op in piece.ops {
         match op {
@@ -524,14 +540,17 @@ priv fn validate_piece(index: u64, piece: BlockPiece, content_w: i64) fails { Er
                 if x < 0 || y < 0 || x + w > content_w || y + style.size > piece.height {
                     fail Error.InvalidPlan { index: index }
                 }
+                widths.push(w)
             },
         }
     }
 }
 
 /// Copies one piece's ops into `drafts[page_index]` at absolute position y0,
-/// staging text bytes in `texts`.
-priv fn draft_piece(mut drafts: Vec<DraftPage>, page_index: u64, piece: BlockPiece, mut texts: Vec<Vec<u8>>, y0: i64) {
+/// staging text bytes in the arena. `widths_in` holds the text-op widths
+/// measured by `validate_piece`, in op order.
+priv fn draft_piece(mut drafts: Vec<DraftPage>, page_index: u64, piece: BlockPiece, mut arena: Vec<u8>, mut spans: Vec<(u64, u64)>, mut widths: Vec<i64>, widths_in: [i64], y0: i64) {
+    let wi = 0u64
     for op in piece.ops {
         match op {
             .Rect { x, y, w, h, color } => {
@@ -541,7 +560,8 @@ priv fn draft_piece(mut drafts: Vec<DraftPage>, page_index: u64, piece: BlockPie
                 drafts[page_index].ops.push(DraftOp.Pill { x: x + MARGIN, y: y + y0, w: w, h: h, color: color })
             },
             .Text { x, y, text, style, color } => {
-                let idx = push_text(mut texts, text)
+                let idx = push_text(mut arena, mut spans, mut widths, text, widths_in[wi])
+                wi = wi + 1
                 drafts[page_index].ops.push(DraftOp.Text {
                     x: x + MARGIN,
                     y: y + y0,
@@ -563,23 +583,22 @@ priv fn draft_piece(mut drafts: Vec<DraftPage>, page_index: u64, piece: BlockPie
     }
 }
 
-priv fn draft_op_in_page(op: DraftOp, texts: [Vec<u8>], page_w: i64, page_h: i64) -> bool {
+priv fn draft_op_in_page(op: DraftOp, widths: [i64], page_w: i64, page_h: i64) -> bool {
     match op {
         .Rect { x, y, w, h, .. } | .Pill { x, y, w, h, .. } | .Image { x, y, w, h, .. } => {
             x >= 0 && y >= 0 && w >= 0 && h >= 0 && x + w <= page_w && y + h <= page_h
         },
         .Text { x, y, bytes_index, style, .. } => {
-            if bytes_index >= texts.len() { return false }
-            let raw: [u8] = texts[bytes_index].view_of()
-            let w = style.measure(Printed { bytes: raw })
+            if bytes_index >= widths.len() { return false }
+            let w = widths[bytes_index]
             x >= 0 && y >= 0 && x + w <= page_w && y + style.size <= page_h
         },
     }
 }
 
-/// Plans every block and builds owned draft pages plus the flat list of text
-/// buffers. No borrow of `assets` escapes this function.
-priv fn draft_document(doc: Document, assets: Assets) -> (Vec<DraftPage>, Vec<Vec<u8>>, u64) fails { Error } {
+/// Plans every block and builds owned draft pages plus the staged text
+/// arena and its spans. No borrow of `assets` escapes this function.
+priv fn draft_document(doc: Document, assets: Assets) -> (Vec<DraftPage>, Vec<u8>, Vec<(u64, u64)>, u64) fails { Error } {
     let ctx = layout_ctx(doc, assets)
     let (page_w, page_h) = page_dimensions(doc.page)
     let cw = ctx.content_w
@@ -587,8 +606,11 @@ priv fn draft_document(doc: Document, assets: Assets) -> (Vec<DraftPage>, Vec<Ve
     let cont_top = continuation_content_top()
     let fresh = ctx.fresh
 
-    let texts: Vec<Vec<u8>> = []
-    let (header_ops, first_top) = first_header(doc, ctx, assets, mut texts)
+    let arena: Vec<u8> = []
+    let spans: Vec<(u64, u64)> = []
+    let widths: Vec<i64> = []
+    let piece_widths: Vec<i64> = []
+    let (header_ops, first_top) = first_header(doc, ctx, assets, mut arena, mut spans, mut widths)
     let drafts: Vec<DraftPage> = [DraftPage { ops: move header_ops }]
     let is_cont: Vec<bool> = [false]
     let cur = 0u64
@@ -608,7 +630,7 @@ priv fn draft_document(doc: Document, assets: Assets) -> (Vec<DraftPage>, Vec<Ve
         let start_new = new_page_flag
         if start_new && is_cont[cur] && blocks_here == 0 { start_new = false }
         if start_new {
-            drafts.push(continuation_page(doc, ctx, mut texts))
+            drafts.push(continuation_page(doc, ctx, mut arena, mut spans, mut widths))
             is_cont.push(true)
             cur = drafts.len() - 1
             content_y = cont_top
@@ -625,23 +647,25 @@ priv fn draft_document(doc: Document, assets: Assets) -> (Vec<DraftPage>, Vec<Ve
                 } else if h > space.current {
                     fail Error.InvalidPlan { index: index }
                 }
-                validate_piece(index, piece, cw)?
+                piece_widths.clear()
+                validate_piece(index, piece, cw, mut piece_widths)?
                 let gap0 = if blocks_here > 0 { BLOCK_GAP } else { 0i64 }
                 let y0 = content_y + gap0
                 if y0 + h > bottom { fail Error.InvalidPlan { index: index } }
-                draft_piece(mut drafts, cur, piece, mut texts, y0)
+                draft_piece(mut drafts, cur, piece, mut arena, mut spans, mut widths, piece_widths.view_of(), y0)
                 content_y = y0 + h
                 blocks_here = blocks_here + 1
             } else {
                 if h > fresh { fail Error.BlockTooLarge { index: index } }
-                validate_piece(index, piece, cw)?
-                drafts.push(continuation_page(doc, ctx, mut texts))
+                piece_widths.clear()
+                validate_piece(index, piece, cw, mut piece_widths)?
+                drafts.push(continuation_page(doc, ctx, mut arena, mut spans, mut widths))
                 is_cont.push(true)
                 cur = drafts.len() - 1
                 content_y = cont_top
                 blocks_here = 0
                 if content_y + h > bottom { fail Error.InvalidPlan { index: index } }
-                draft_piece(mut drafts, cur, piece, mut texts, content_y)
+                draft_piece(mut drafts, cur, piece, mut arena, mut spans, mut widths, piece_widths.view_of(), content_y)
                 content_y = content_y + h
                 blocks_here = 1
             }
@@ -654,16 +678,17 @@ priv fn draft_document(doc: Document, assets: Assets) -> (Vec<DraftPage>, Vec<Ve
     let half = cw / 2
     for k in 0u64..n_pages {
         if !doc.footer.text.is_empty() {
-            push_fitted_draft(mut drafts[k].ops, mut texts, ctx.print(doc.footer.text), SMALL, GRAY, MARGIN, footer_y, half, dots)
+            push_fitted_draft(mut drafts[k].ops, mut arena, mut spans, mut widths, ctx.print(doc.footer.text), SMALL, GRAY, MARGIN, footer_y, half, dots)
         }
         if !doc.footer.audit.is_empty() {
-            push_fitted_draft(mut drafts[k].ops, mut texts, ctx.print(doc.footer.audit), AUDIT, GRAY, MARGIN, footer_y + SMALL_LEADING, half, dots)
+            push_fitted_draft(mut drafts[k].ops, mut arena, mut spans, mut widths, ctx.print(doc.footer.audit), AUDIT, GRAY, MARGIN, footer_y + SMALL_LEADING, half, dots)
         }
         if doc.footer.page_numbers {
             let label = "Page ${k + 1} of $n_pages"
-            let idx = push_text(mut texts, Printed { bytes: std.bytes.of_str(label) })
-            let raw: [u8] = texts[idx].view_of()
-            let lw = SMALL.measure(Printed { bytes: raw })
+            let label_bytes = std.bytes.of_str(label)
+            let printed = Printed { bytes: label_bytes.view_of() }
+            let lw = SMALL.measure(printed)
+            let idx = push_text(mut arena, mut spans, mut widths, printed, lw)
             drafts[k].ops.push(DraftOp.Text {
                 x: page_w - MARGIN - lw,
                 y: footer_y,
@@ -674,13 +699,13 @@ priv fn draft_document(doc: Document, assets: Assets) -> (Vec<DraftPage>, Vec<Ve
         }
     }
 
-    let text_view = texts.view_of()
+    let widths_view = widths.view_of()
     for k in 0u64..n_pages {
         for op in drafts[k].ops {
-            if !draft_op_in_page(op, text_view, page_w, page_h) { fail Error.InvalidLayout }
+            if !draft_op_in_page(op, widths_view, page_w, page_h) { fail Error.InvalidLayout }
         }
     }
-    (drafts, texts, n_pages)
+    (drafts, move arena, move spans, n_pages)
 }
 
 // ── Flow engine ─────────────────────────────────────────────────────────────
@@ -694,16 +719,9 @@ priv fn draft_document(doc: Document, assets: Assets) -> (Vec<DraftPage>, Vec<Ve
 /// `assets.copied`.
 pub fn flow_document(doc: Document, mut assets: Assets) -> (Vec<Page>, u64, u64) from { assets } fails { Error } {
     assets.texts.clear()
-    assets.copied.clear()
     let lost = prepare_texts(doc, mut assets)
-    let (drafts, owned_texts, n_pages) = draft_document(doc, assets)?
-    let spans: Vec<(u64, u64)> = Vec.with_capacity(owned_texts.len())
-    for v in owned_texts.view_of() {
-        let off = assets.copied.len()
-        let len = v.len()
-        assets.copied.push_bytes(v.view_of())
-        spans.push((off, len))
-    }
+    let (drafts, arena, spans, n_pages) = draft_document(doc, assets)?
+    assets.copied = move arena
     let pool = assets.copied.view_of()
     let pages = std.Vec.filled<Page>(n_pages, Page { ops: [] })
     for i in 0u64..n_pages {

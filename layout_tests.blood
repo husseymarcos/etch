@@ -444,7 +444,7 @@ test "letter landscape renders valid deterministic PDFs with all ops in bounds" 
 }
 
 test "load_assets resolves paths, dedupes, and reports IO/image errors" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         assert resolve_asset_path("/base", "a.png") == "/base/a.png"
         assert resolve_asset_path("/base/", "a.png") == "/base/a.png"
         assert resolve_asset_path("", "a.png") == "a.png"

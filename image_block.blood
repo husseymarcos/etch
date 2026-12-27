@@ -3,14 +3,15 @@ namespace etch
 /// Gap between the bottom of the image and the top of its caption.
 const IMAGE_CAPTION_GAP: i64 = 600
 
-/// Total height of an image piece: the fitted image height plus the caption
-/// gap and wrapped caption lines when the caption is non-empty.
-priv fn image_total_height(caption: str, ctx: LayoutCtx, img_h: i64) -> i64 {
-    if caption.is_empty() { return img_h }
-    let printed = ctx.print(caption)
+/// Wrapped caption lines for an image block: empty when the caption is
+/// empty, otherwise its `SMALL` spans at content width. Computed once and
+/// shared by the height calculation and the emit pass.
+priv fn caption_spans(caption: str, ctx: LayoutCtx) -> Vec<Span> {
     let spans: Vec<Span> = []
+    if caption.is_empty() { return spans }
+    let printed = ctx.print(caption)
     SMALL.wrap(printed, SMALL.em(ctx.content_w), 0, ALL_LINES, mut spans)
-    img_h + IMAGE_CAPTION_GAP + spans.len().to_i64() * SMALL_LEADING
+    spans
 }
 
 /// Builds the piece for an image whose box and total height are already
@@ -20,6 +21,7 @@ priv fn image_total_height(caption: str, ctx: LayoutCtx, img_h: i64) -> i64 {
 priv fn build_image_plan(
     caption: str,
     ctx: LayoutCtx,
+    cap_spans: [Span],
     pidx: u64,
     img_x: i64,
     img_w: i64,
@@ -31,10 +33,8 @@ priv fn build_image_plan(
     ops.push(Op.Image { x: img_x, y: 0, w: img_w, h: img_h, picture: pidx })
     if !caption.is_empty() {
         let printed = ctx.print(caption)
-        let spans: Vec<Span> = []
-        SMALL.wrap(printed, SMALL.em(ctx.content_w), 0, ALL_LINES, mut spans)
         let y = img_h + IMAGE_CAPTION_GAP
-        for span in spans {
+        for span in cap_spans {
             let line = printed.line(span)
             if span.a < span.b {
                 let lw = SMALL.measure(line)
@@ -106,11 +106,16 @@ pub fn plan_image(index: u64, doc: Document, ctx: LayoutCtx, space: BlockSpace, 
         if img_h < 1 { img_h = 1 }
         let img_x = (ctx.content_w - img_w) / 2
 
-        let height = image_total_height(caption, ctx, img_h)
+        let cap_spans = caption_spans(caption, ctx)
+        let height = if caption.is_empty() {
+            img_h
+        } else {
+            img_h + IMAGE_CAPTION_GAP + cap_spans.len().to_i64() * SMALL_LEADING
+        }
         let new_page = height > space.current
         if new_page && height > space.fresh {
             fail Error.BlockTooLarge { index: index }
         }
-        build_image_plan(caption, ctx, pidx, img_x, img_w, img_h, height, new_page)
+        build_image_plan(caption, ctx, cap_spans.view_of(), pidx, img_x, img_w, img_h, height, new_page)
     }
 }

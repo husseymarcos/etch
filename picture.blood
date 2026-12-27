@@ -17,8 +17,19 @@ pub struct Picture {
 @derive(Copy, Eq, Show)
 pub struct BadPicture {}
 
-/// A JPEG up to this size goes in as it came.
+/// A JPEG up to this size goes in as it came even when it needs a downscale;
+/// larger JPEGs go in as they came only when they already fit the pixel box.
 const MAX_JPEG_PIXELS: u32 = 1000
+
+/// The JPEG decode scale (in eighths) for a `head_w` by `head_h` source that
+/// will be resampled to `fit_w` by `fit_h`: 1 (an eighth-size decode) when
+/// even that still covers the fit box, else 8 (full decode). Half- and
+/// quarter-size decodes are not used: they miss the decoder's fast full-size
+/// paths and measured slower than decoding in full and resampling.
+priv fn jpeg_scale(head_w: u32, head_h: u32, fit_w: u32, fit_h: u32) -> u32 {
+    if head_w.to_u64() / 8 >= fit_w.to_u64() && head_h.to_u64() / 8 >= fit_h.to_u64() { return 1u32 }
+    8u32
+}
 
 /// Compression for embedded images.
 const PICTURE_LEVEL: u8 = 1u8
@@ -37,10 +48,27 @@ priv fn load_picture_inner(bytes: [u8], max_px_w: u32, max_px_h: u32) -> Picture
     let caps = image.Caps.default()
     let head = image.inspect(bytes, caps)?
     if head.w == 0 || head.h == 0 { fail image.Error.Malformed }
-    let pic = image.decode(bytes, caps)?
-    // PDF readers take JPEG directly, so a small one goes in untouched.
-    if head.format == .Jpeg && head.channels != 4u8 && head.w <= MAX_JPEG_PIXELS && head.h <= MAX_JPEG_PIXELS {
+    // PDF readers take JPEG directly: when no resample is needed (the source
+    // already fits the pixel box) or the source is small, embed the bytes
+    // untouched instead of decoding. Deciding from the header alone also
+    // avoids a decode whose result would be thrown away.
+    let plain_jpeg = head.format == .Jpeg && (head.channels == 1u8 || head.channels == 3u8)
+    if plain_jpeg && (head.w <= max_px_w && head.h <= max_px_h || head.w <= MAX_JPEG_PIXELS && head.h <= MAX_JPEG_PIXELS) {
         return Picture { w: head.w, h: head.h, data: bytes.to_vec(), jpeg: true, gray: head.channels == 1u8, mask: [] }
+    }
+    // A JPEG that needs a big downscale decodes at a reduced scale whose
+    // pixels still cover the fit box; the resample below then shrinks the
+    // (already much smaller) raster the rest of the way.
+    let pic = if plain_jpeg {
+        let (fw, fh) = fit_picture(head.w, head.h, max_px_w, max_px_h)
+        let scale = jpeg_scale(head.w, head.h, fw, fh)
+        if scale == 8u32 {
+            image.decode(bytes, caps)?
+        } else {
+            image.jpeg_decode_with(bytes, caps, image.JpegOptions { scale: scale })?
+        }
+    } else {
+        image.decode(bytes, caps)?
     }
     let (w, h) = fit_picture(pic.w, pic.h, max_px_w, max_px_h)
     if w != pic.w || h != pic.h { pic = image.resample(pic, w, h, .Lanczos)? }

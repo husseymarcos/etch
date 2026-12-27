@@ -16,48 +16,98 @@ pub fn resolve_asset_path(base_dir: str, path: str) -> str {
     "${base_dir}/${path}"
 }
 
-priv fn read_picture(path: str, max_w: u32, max_h: u32) -> Picture needs { std.sys.Fs } fails { Error } {
-    let bytes = try {
-        std.sys.Fs.read(path)?
-    } catch {
-        std.sys.IoError { .. } => fail Error.Io { path: path.clone() },
-    }
-    let pic = try {
-        load_picture(bytes, max_w, max_h)?
-    } catch {
-        BadPicture { .. } => fail Error.BadImage { path: path.clone() },
-    }
-    pic
+/// One decode job's outcome, carried out of the parallel decode.
+priv enum Loaded {
+    Done(Picture)
+    Broken
 }
 
-priv fn load_dedup(mut assets: Assets, mut paths: Vec<(str, u64)>, path: str, max_w: u32, max_h: u32) -> u64 needs { std.sys.Fs } fails { Error } {
-    for i in 0u64..paths.len() {
-        if paths[i].0 == path { return paths[i].1 }
+priv fn decode_one(bytes: [u8], max_w: u32, max_h: u32) -> Loaded {
+    try {
+        Loaded.Done(load_picture(bytes, max_w, max_h)?)
+    } catch {
+        BadPicture { .. } => Loaded.Broken,
     }
-    let pic = read_picture(path, max_w, max_h)?
-    let idx = assets.pictures.len()
-    assets.pictures.push(move pic)
-    paths.push((path.clone(), idx))
-    idx
 }
 
 /// Loads the brand logo and all image blocks, deduping identical resolved
 /// paths. Pixel boxes are sized for 300 DPI at the printed box: the logo uses
 /// 140x42pt (583x175px); image blocks use the page content width by 45% of a
 /// fresh continuation page's content height.
-pub fn load_assets(doc: Document, base_dir: str) -> Assets needs { std.sys.Fs } fails { Error } {
-    let assets = Assets { pictures: [], logo: .None, image_slots: [] }
-    let paths: Vec<(str, u64)> = []
+///
+/// Files are read in first-seen order (logo first, then image blocks), then
+/// decoded in parallel; decode failures surface in that same order. Because
+/// every read happens before every decode, a document with both an unreadable
+/// file and a corrupt image reports the unreadable file.
+pub fn load_assets(doc: Document, base_dir: str) -> Assets needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let (page_w, page_h) = page_dimensions(doc.page)
     let logo_w_px = max_pixels(LOGO_W)
     let logo_h_px = max_pixels(LOGO_H)
     let image_w_px = max_pixels(content_width(page_w))
     let image_h_px = max_pixels(image_max_height(continuation_capacity(page_h)))
 
+    // Unique resolved paths in first-seen order, logo first (its box wins
+    // when a block reuses the logo path), with a path-to-job map for dedup.
+    let job_paths: Vec<str> = []
+    let job_max: Vec<(u32, u32)> = []
+    let by_path = std.Map.new<str, u64>()
     if !doc.brand.logo.is_empty() {
         let resolved = resolve_asset_path(base_dir, doc.brand.logo)
-        let idx = load_dedup(mut assets, mut paths, resolved, logo_w_px, logo_h_px)?
-        assets.logo = .Some(idx)
+        by_path.insert(resolved.clone(), 0u64)
+        job_paths.push(move resolved)
+        job_max.push((logo_w_px, logo_h_px))
+    }
+    for block in doc.blocks {
+        match block {
+            .Image { src, .. } => {
+                if !src.is_empty() {
+                    let resolved = resolve_asset_path(base_dir, src)
+                    if by_path.lookup(resolved.clone()).is_none() {
+                        by_path.insert(resolved.clone(), job_paths.len())
+                        job_paths.push(move resolved)
+                        job_max.push((image_w_px, image_h_px))
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+
+    let job_bytes: Vec<Vec<u8>> = Vec.with_capacity(job_paths.len())
+    for path in job_paths.view_of() {
+        let bytes = try {
+            std.sys.Fs.read(path)?
+        } catch {
+            std.sys.IoError { .. } => fail Error.Io { path: path.clone() },
+        }
+        job_bytes.push(bytes)
+    }
+
+    let loaded: Vec<Loaded> = if job_paths.len() <= 1 {
+        let out: Vec<Loaded> = Vec.with_capacity(job_paths.len())
+        for i in 0u64..job_paths.len() {
+            out.push(decode_one(job_bytes[i].view_of(), job_max[i].0, job_max[i].1))
+        }
+        out
+    } else {
+        let ids: Vec<u64> = Vec.with_capacity(job_paths.len())
+        for i in 0u64..job_paths.len() { ids.push(i) }
+        std.tasks.par_map_dynamic(ids.view_of(), 1) { i =>
+            decode_one(job_bytes[i].view_of(), job_max[i].0, job_max[i].1)
+        }
+    }
+
+    let assets = Assets { pictures: [], logo: .None, image_slots: [] }
+    let job = 0u64
+    for item in move loaded {
+        match item {
+            .Done(pic) => assets.pictures.push(move pic),
+            .Broken => fail Error.BadImage { path: job_paths[job].clone() },
+        }
+        job = job + 1
+    }
+    if !doc.brand.logo.is_empty() {
+        assets.logo = by_path.lookup(resolve_asset_path(base_dir, doc.brand.logo))
     }
 
     let slots: Vec<Option<u64>> = Vec.with_capacity(doc.blocks.len())
@@ -67,9 +117,7 @@ pub fn load_assets(doc: Document, base_dir: str) -> Assets needs { std.sys.Fs } 
                 if src.is_empty() {
                     slots.push(.None)
                 } else {
-                    let resolved = resolve_asset_path(base_dir, src)
-                    let idx = load_dedup(mut assets, mut paths, resolved, image_w_px, image_h_px)?
-                    slots.push(.Some(idx))
+                    slots.push(by_path.lookup(resolve_asset_path(base_dir, src)))
                 }
             },
             _ => slots.push(.None),

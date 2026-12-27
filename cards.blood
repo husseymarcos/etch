@@ -23,11 +23,11 @@ const CARDS_KV_KEY_LEADING: i64 = 1100
 /// Vertical gap between key-value rows (8pt).
 const CARDS_KV_ROW_GAP: i64 = 800
 
-/// Number of wrapped lines `t` occupies at `style` within `width`.
-priv fn cards_line_count(t: Printed, style: TextStyle, width: i64) -> u64 {
-    if t.bytes.len() == 0 { return 0u64 }
-    let spans: Vec<Span> = []
-    style.wrap(t, style.em(width), 0, ALL_LINES, mut spans)
+/// Line count for spans already wrapped from text of printed length `len`:
+/// empty text counts as zero lines even though `wrap` yields one empty
+/// span for it.
+priv fn counted_lines(len: u64, spans: [Span]) -> u64 {
+    if len == 0 { return 0u64 }
     spans.len()
 }
 
@@ -41,11 +41,32 @@ pub fn plan_kpis(index: u64, doc: Document, ctx: LayoutCtx, space: BlockSpace, a
             let inner_w = card_w - CARDS_BAR_W - 2 * CARDS_PAD
             if card_w <= 0 || inner_w <= 0 { fail Error.InvalidPlan { index: index } }
 
+            // Wrap each label and value once and keep the spans for the
+            // emit pass below (previously measured, then wrapped again).
+            // Only printed lengths are kept alongside: stored slices would
+            // borrow the text pool across loop iterations.
+            let label_lens: Vec<u64> = []
+            let value_lens: Vec<u64> = []
+            let label_spans: Vec<Vec<Span>> = []
+            let value_spans: Vec<Vec<Span>> = []
+            for item in items {
+                let lp = ctx.print(item.label)
+                let ls: Vec<Span> = []
+                KPI_LABEL.wrap(lp, KPI_LABEL.em(inner_w), 0, ALL_LINES, mut ls)
+                label_lens.push(lp.bytes.len())
+                label_spans.push(move ls)
+                let vp = ctx.print(item.value)
+                let vs: Vec<Span> = []
+                KPI_VALUE.wrap(vp, KPI_VALUE.em(inner_w), 0, ALL_LINES, mut vs)
+                value_lens.push(vp.bytes.len())
+                value_spans.push(move vs)
+            }
+
             // All cards in the row share the tallest card height.
             let card_h: i64 = 0
-            for item in items {
-                let label_h = cards_line_count(ctx.print(item.label), KPI_LABEL, inner_w).to_i64() * CARDS_KPI_LABEL_LEADING
-                let value_h = cards_line_count(ctx.print(item.value), KPI_VALUE, inner_w).to_i64() * CARDS_KPI_VALUE_LEADING
+            for i in 0u64..items.len() {
+                let label_h = counted_lines(label_lens[i], label_spans[i].view_of()).to_i64() * CARDS_KPI_LABEL_LEADING
+                let value_h = counted_lines(value_lens[i], value_spans[i].view_of()).to_i64() * CARDS_KPI_VALUE_LEADING
                 let h = CARDS_PAD * 2 + label_h + CARDS_KPI_VALUE_GAP + value_h
                 if h > card_h { card_h = h }
             }
@@ -82,11 +103,9 @@ pub fn plan_kpis(index: u64, doc: Document, ctx: LayoutCtx, space: BlockSpace, a
                 let label_y = title_h + CARDS_PAD
 
                 let label = ctx.print(items[i].label)
-                let label_spans: Vec<Span> = []
-                KPI_LABEL.wrap(label, KPI_LABEL.em(inner_w), 0, ALL_LINES, mut label_spans)
-                let label_h = label_spans.len().to_i64() * CARDS_KPI_LABEL_LEADING
+                let label_h = label_spans[i].len().to_i64() * CARDS_KPI_LABEL_LEADING
                 let li = 0u64
-                for span in label_spans {
+                for span in label_spans[i].view_of() {
                     if span.a < span.b {
                         ops.push(Op.Text {
                             x: tx,
@@ -101,10 +120,8 @@ pub fn plan_kpis(index: u64, doc: Document, ctx: LayoutCtx, space: BlockSpace, a
 
                 let value_y = label_y + label_h + CARDS_KPI_VALUE_GAP
                 let value = ctx.print(items[i].value)
-                let value_spans: Vec<Span> = []
-                KPI_VALUE.wrap(value, KPI_VALUE.em(inner_w), 0, ALL_LINES, mut value_spans)
                 let vi = 0u64
-                for span in value_spans {
+                for span in value_spans[i].view_of() {
                     if span.a < span.b {
                         ops.push(Op.Text {
                             x: tx,
@@ -136,8 +153,15 @@ pub fn plan_callout(index: u64, doc: Document, ctx: LayoutCtx, space: BlockSpace
             let inner_w = ctx.content_w - CARDS_BAR_W - 2 * CARDS_PAD
             if inner_w <= 0 { fail Error.InvalidPlan { index: index } }
 
-            let title_lines = cards_line_count(ctx.print(title), BLOCK_TITLE, inner_w)
-            let body_lines = cards_line_count(ctx.print(body), CALLOUT_BODY, inner_w)
+            // Wrap title and body once; the emit pass reuses these spans.
+            let title_t = ctx.print(title)
+            let title_spans: Vec<Span> = []
+            BLOCK_TITLE.wrap(title_t, BLOCK_TITLE.em(inner_w), 0, ALL_LINES, mut title_spans)
+            let body_t = ctx.print(body)
+            let body_spans: Vec<Span> = []
+            CALLOUT_BODY.wrap(body_t, CALLOUT_BODY.em(inner_w), 0, ALL_LINES, mut body_spans)
+            let title_lines = counted_lines(title_t.bytes.len(), title_spans.view_of())
+            let body_lines = counted_lines(body_t.bytes.len(), body_spans.view_of())
             let title_h = if title_lines > 0 {
                 title_lines.to_i64() * BLOCK_TITLE_LEADING + BLOCK_TITLE_GAP
             } else {
@@ -160,11 +184,8 @@ pub fn plan_callout(index: u64, doc: Document, ctx: LayoutCtx, space: BlockSpace
             ops.push(Op.Rect { x: 0, y: 0, w: CARDS_BAR_W, h: box_h, color: tc })
             let tx = CARDS_BAR_W + CARDS_PAD
 
-            let title_t = ctx.print(title)
-            let title_spans: Vec<Span> = []
-            BLOCK_TITLE.wrap(title_t, BLOCK_TITLE.em(inner_w), 0, ALL_LINES, mut title_spans)
             let ti = 0u64
-            for span in title_spans {
+            for span in title_spans.view_of() {
                 if span.a < span.b {
                     ops.push(Op.Text {
                         x: tx,
@@ -178,11 +199,8 @@ pub fn plan_callout(index: u64, doc: Document, ctx: LayoutCtx, space: BlockSpace
             }
 
             let body_y = CARDS_PAD + title_h
-            let body_t = ctx.print(body)
-            let body_spans: Vec<Span> = []
-            CALLOUT_BODY.wrap(body_t, CALLOUT_BODY.em(inner_w), 0, ALL_LINES, mut body_spans)
             let bi = 0u64
-            for span in body_spans {
+            for span in body_spans.view_of() {
                 if span.a < span.b {
                     ops.push(Op.Text {
                         x: tx,
@@ -214,6 +232,26 @@ pub fn plan_keyvalue(index: u64, doc: Document, ctx: LayoutCtx, space: BlockSpac
             let (title_h, _) = plan_block_title(title, ctx, BLOCK_TITLE_GAP)
             let n_rows = (items.len() + cols - 1) / cols
 
+            // Wrap every key and value once and keep the spans for the emit
+            // passes below (previously wrapped up to three times per key).
+            // Only printed lengths are kept alongside (see plan_kpis).
+            let key_lens: Vec<u64> = []
+            let value_lens: Vec<u64> = []
+            let key_spans: Vec<Vec<Span>> = []
+            let value_spans: Vec<Vec<Span>> = []
+            for item in items {
+                let kp = ctx.print(item.key)
+                let ks: Vec<Span> = []
+                KV_KEY.wrap(kp, KV_KEY.em(col_w), 0, ALL_LINES, mut ks)
+                key_lens.push(kp.bytes.len())
+                key_spans.push(move ks)
+                let vp = ctx.print(item.value)
+                let vs: Vec<Span> = []
+                KV_VALUE.wrap(vp, KV_VALUE.em(col_w), 0, ALL_LINES, mut vs)
+                value_lens.push(vp.bytes.len())
+                value_spans.push(move vs)
+            }
+
             // Height of each row = tallest key/value cell in that row.
             let row_heights: Vec<i64> = Vec.with_capacity(n_rows)
             for r in 0u64..n_rows {
@@ -222,8 +260,8 @@ pub fn plan_keyvalue(index: u64, doc: Document, ctx: LayoutCtx, space: BlockSpac
                 let row_h: i64 = 0
                 let ci = start
                 while ci < end {
-                    let key_h = cards_line_count(ctx.print(items[ci].key), KV_KEY, col_w).to_i64() * CARDS_KV_KEY_LEADING
-                    let value_h = cards_line_count(ctx.print(items[ci].value), KV_VALUE, col_w).to_i64() * KV_LEADING
+                    let key_h = counted_lines(key_lens[ci], key_spans[ci].view_of()).to_i64() * CARDS_KV_KEY_LEADING
+                    let value_h = counted_lines(value_lens[ci], value_spans[ci].view_of()).to_i64() * KV_LEADING
                     let cell_h = key_h + value_h
                     if cell_h > row_h { row_h = cell_h }
                     ci = ci + 1
@@ -299,10 +337,8 @@ pub fn plan_keyvalue(index: u64, doc: Document, ctx: LayoutCtx, space: BlockSpac
 
                         let key_t = ctx.print(items[ci].key)
                         if key_t.bytes.len() > 0 {
-                            let key_spans: Vec<Span> = []
-                            KV_KEY.wrap(key_t, KV_KEY.em(col_w), 0, ALL_LINES, mut key_spans)
                             let li = 0u64
-                            for span in key_spans {
+                            for span in key_spans[ci].view_of() {
                                 if span.a < span.b {
                                     ops.push(Op.Text {
                                         x: x,
@@ -315,14 +351,12 @@ pub fn plan_keyvalue(index: u64, doc: Document, ctx: LayoutCtx, space: BlockSpac
                                 li = li + 1
                             }
                         }
-                        let key_h = cards_line_count(key_t, KV_KEY, col_w).to_i64() * CARDS_KV_KEY_LEADING
+                        let key_h = counted_lines(key_lens[ci], key_spans[ci].view_of()).to_i64() * CARDS_KV_KEY_LEADING
 
                         let value_t = ctx.print(items[ci].value)
                         if value_t.bytes.len() > 0 {
-                            let value_spans: Vec<Span> = []
-                            KV_VALUE.wrap(value_t, KV_VALUE.em(col_w), 0, ALL_LINES, mut value_spans)
                             let vi = 0u64
-                            for span in value_spans {
+                            for span in value_spans[ci].view_of() {
                                 if span.a < span.b {
                                     ops.push(Op.Text {
                                         x: x,
