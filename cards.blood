@@ -1,40 +1,351 @@
 namespace etch
 
-// STUB MODULE — owned by issue #6 (05 · KPI, callout, key-value blocks).
-// Replace these stubs with the real planners and tests in `cards_tests.blood`.
-// The signatures below are the shared dispatch contract documented in
-// `blocks.blood`:
+// ── KPI / callout / key-value block planners ────────────────────────────────
 //
-//   plan_kpis(index: u64, doc: Document, ctx: LayoutCtx,
-//             space: BlockSpace, assets: Assets) -> BlockPlan fails { Error }
-//   plan_callout(... same shape ...)
-//   plan_keyvalue(... same shape ...)
-//
-// Read the block fields with `doc.blocks[index]` and emit piece-relative ops
-// using `ctx.print(...)` for text bytes.
+// All three planners emit piece-relative ops (x in [0, content_w], y in
+// [0, height]) with text bytes from `ctx.print(...)`. Blocks read their fields
+// from `doc.blocks[index]` so `Error.BlockTooLarge` can name the block.
+
+/// Horizontal gap between KPI cards and key-value columns (10pt).
+const CARDS_COL_GAP: i64 = 1000
+/// Inner padding of KPI cards and callout boxes (12pt).
+const CARDS_PAD: i64 = 1200
+/// Width of the tone accent bar on KPI cards and callouts (3pt).
+const CARDS_BAR_W: i64 = 300
+/// KPI label line advance (KPI_LABEL is 8pt, matching SMALL_LEADING).
+const CARDS_KPI_LABEL_LEADING: i64 = 1100
+/// KPI value line advance (KPI_VALUE is bold 18pt).
+const CARDS_KPI_VALUE_LEADING: i64 = 2200
+/// Gap between a KPI label block and its value (4pt).
+const CARDS_KPI_VALUE_GAP: i64 = 400
+/// Key-value key line advance (KV_KEY is 8pt, matching SMALL_LEADING).
+const CARDS_KV_KEY_LEADING: i64 = 1100
+/// Vertical gap between key-value rows (8pt).
+const CARDS_KV_ROW_GAP: i64 = 800
+
+/// Number of wrapped lines `t` occupies at `style` within `width`.
+priv fn cards_line_count(t: Printed, style: TextStyle, width: i64) -> u64 {
+    if t.bytes.len() == 0 { return 0u64 }
+    let spans: Vec<Span> = []
+    style.wrap(t, style.em(width), 0, ALL_LINES, mut spans)
+    spans.len()
+}
+
 pub fn plan_kpis(index: u64, doc: Document, ctx: LayoutCtx, space: BlockSpace, assets: Assets) -> BlockPlan fails { Error } {
-    let _ = index
-    let _ = doc
-    let _ = ctx
-    let _ = space
     let _ = assets
-    BlockPlan { new_page: false, pieces: [] }
+    match doc.blocks[index] {
+        .Kpis { title, items } => {
+            let count = items.len()
+            if count == 0 { fail Error.InvalidPlan { index: index } }
+            let card_w = (ctx.content_w - (count - 1).to_i64() * CARDS_COL_GAP) / count.to_i64()
+            let inner_w = card_w - CARDS_BAR_W - 2 * CARDS_PAD
+            if card_w <= 0 || inner_w <= 0 { fail Error.InvalidPlan { index: index } }
+
+            // All cards in the row share the tallest card height.
+            let card_h: i64 = 0
+            for item in items {
+                let label_h = cards_line_count(ctx.print(item.label), KPI_LABEL, inner_w).to_i64() * CARDS_KPI_LABEL_LEADING
+                let value_h = cards_line_count(ctx.print(item.value), KPI_VALUE, inner_w).to_i64() * CARDS_KPI_VALUE_LEADING
+                let h = CARDS_PAD * 2 + label_h + CARDS_KPI_VALUE_GAP + value_h
+                if h > card_h { card_h = h }
+            }
+
+            let (title_h, title_ops) = plan_block_title(title, ctx, BLOCK_TITLE_GAP)
+            let total_h = title_h + card_h
+            let new_page = false
+            if total_h <= space.current {
+                new_page = false
+            } else if total_h <= space.fresh {
+                new_page = true
+            } else {
+                fail Error.BlockTooLarge { index: index }
+            }
+
+            let ops: Vec<Op> = []
+            for op in move title_ops { ops.push(op) }
+
+            let i = 0u64
+            while i < count {
+                let x = i.to_i64() * (card_w + CARDS_COL_GAP)
+                let tone = tone_color(items[i].tone, ctx.accent)
+                let bg = tone.tint(8)
+                let value_base = match items[i].tone {
+                    .Neutral => INK,
+                    .Positive => GREEN,
+                    .Negative => RED,
+                    .Warning => AMBER,
+                }
+                let value_color = value_base.readable()
+                ops.push(Op.Rect { x: x, y: title_h, w: card_w, h: card_h, color: bg })
+                ops.push(Op.Rect { x: x, y: title_h, w: CARDS_BAR_W, h: card_h, color: tone })
+                let tx = x + CARDS_BAR_W + CARDS_PAD
+                let label_y = title_h + CARDS_PAD
+
+                let label = ctx.print(items[i].label)
+                let label_spans: Vec<Span> = []
+                KPI_LABEL.wrap(label, KPI_LABEL.em(inner_w), 0, ALL_LINES, mut label_spans)
+                let label_h = label_spans.len().to_i64() * CARDS_KPI_LABEL_LEADING
+                let li = 0u64
+                for span in label_spans {
+                    if span.a < span.b {
+                        ops.push(Op.Text {
+                            x: tx,
+                            y: label_y + li.to_i64() * CARDS_KPI_LABEL_LEADING,
+                            text: label.line(span),
+                            style: KPI_LABEL,
+                            color: GRAY,
+                        })
+                    }
+                    li = li + 1
+                }
+
+                let value_y = label_y + label_h + CARDS_KPI_VALUE_GAP
+                let value = ctx.print(items[i].value)
+                let value_spans: Vec<Span> = []
+                KPI_VALUE.wrap(value, KPI_VALUE.em(inner_w), 0, ALL_LINES, mut value_spans)
+                let vi = 0u64
+                for span in value_spans {
+                    if span.a < span.b {
+                        ops.push(Op.Text {
+                            x: tx,
+                            y: value_y + vi.to_i64() * CARDS_KPI_VALUE_LEADING,
+                            text: value.line(span),
+                            style: KPI_VALUE,
+                            color: value_color,
+                        })
+                    }
+                    vi = vi + 1
+                }
+                i = i + 1
+            }
+
+            let pieces = std.Vec.filled<BlockPiece>(1, BlockPiece { height: total_h, ops: move ops })
+            BlockPlan { new_page: new_page, pieces: move pieces }
+        },
+        _ => fail Error.InvalidPlan { index: index },
+    }
 }
 
 pub fn plan_callout(index: u64, doc: Document, ctx: LayoutCtx, space: BlockSpace, assets: Assets) -> BlockPlan fails { Error } {
-    let _ = index
-    let _ = doc
-    let _ = ctx
-    let _ = space
     let _ = assets
-    BlockPlan { new_page: false, pieces: [] }
+    match doc.blocks[index] {
+        .Callout { title, body, tone } => {
+            let tc = tone_color(tone, ctx.accent)
+            let bg = tc.tint(8)
+            let title_color = tc.readable()
+            let inner_w = ctx.content_w - CARDS_BAR_W - 2 * CARDS_PAD
+            if inner_w <= 0 { fail Error.InvalidPlan { index: index } }
+
+            let title_lines = cards_line_count(ctx.print(title), BLOCK_TITLE, inner_w)
+            let body_lines = cards_line_count(ctx.print(body), CALLOUT_BODY, inner_w)
+            let title_h = if title_lines > 0 {
+                title_lines.to_i64() * BLOCK_TITLE_LEADING + BLOCK_TITLE_GAP
+            } else {
+                0i64
+            }
+            let body_h = body_lines.to_i64() * CALLOUT_LEADING
+            let box_h = CARDS_PAD * 2 + title_h + body_h
+
+            let new_page = false
+            if box_h <= space.current {
+                new_page = false
+            } else if box_h <= space.fresh {
+                new_page = true
+            } else {
+                fail Error.BlockTooLarge { index: index }
+            }
+
+            let ops: Vec<Op> = []
+            ops.push(Op.Rect { x: 0, y: 0, w: ctx.content_w, h: box_h, color: bg })
+            ops.push(Op.Rect { x: 0, y: 0, w: CARDS_BAR_W, h: box_h, color: tc })
+            let tx = CARDS_BAR_W + CARDS_PAD
+
+            let title_t = ctx.print(title)
+            let title_spans: Vec<Span> = []
+            BLOCK_TITLE.wrap(title_t, BLOCK_TITLE.em(inner_w), 0, ALL_LINES, mut title_spans)
+            let ti = 0u64
+            for span in title_spans {
+                if span.a < span.b {
+                    ops.push(Op.Text {
+                        x: tx,
+                        y: CARDS_PAD + ti.to_i64() * BLOCK_TITLE_LEADING,
+                        text: title_t.line(span),
+                        style: BLOCK_TITLE,
+                        color: title_color,
+                    })
+                }
+                ti = ti + 1
+            }
+
+            let body_y = CARDS_PAD + title_h
+            let body_t = ctx.print(body)
+            let body_spans: Vec<Span> = []
+            CALLOUT_BODY.wrap(body_t, CALLOUT_BODY.em(inner_w), 0, ALL_LINES, mut body_spans)
+            let bi = 0u64
+            for span in body_spans {
+                if span.a < span.b {
+                    ops.push(Op.Text {
+                        x: tx,
+                        y: body_y + bi.to_i64() * CALLOUT_LEADING,
+                        text: body_t.line(span),
+                        style: CALLOUT_BODY,
+                        color: INK,
+                    })
+                }
+                bi = bi + 1
+            }
+
+            let pieces = std.Vec.filled<BlockPiece>(1, BlockPiece { height: box_h, ops: move ops })
+            BlockPlan { new_page: new_page, pieces: move pieces }
+        },
+        _ => fail Error.InvalidPlan { index: index },
+    }
 }
 
 pub fn plan_keyvalue(index: u64, doc: Document, ctx: LayoutCtx, space: BlockSpace, assets: Assets) -> BlockPlan fails { Error } {
-    let _ = index
-    let _ = doc
-    let _ = ctx
-    let _ = space
     let _ = assets
-    BlockPlan { new_page: false, pieces: [] }
+    match doc.blocks[index] {
+        .KeyValue { title, columns, items } => {
+            let cols = columns.to_u64()
+            if cols == 0 || cols > 3 || items.len() == 0 { fail Error.InvalidPlan { index: index } }
+            let col_w = (ctx.content_w - (cols - 1).to_i64() * CARDS_COL_GAP) / cols.to_i64()
+            if col_w <= 0 { fail Error.InvalidPlan { index: index } }
+
+            let (title_h, _) = plan_block_title(title, ctx, BLOCK_TITLE_GAP)
+            let n_rows = (items.len() + cols - 1) / cols
+
+            // Height of each row = tallest key/value cell in that row.
+            let row_heights: Vec<i64> = Vec.with_capacity(n_rows)
+            for r in 0u64..n_rows {
+                let start = r * cols
+                let end = if start + cols < items.len() { start + cols } else { items.len() }
+                let row_h: i64 = 0
+                let ci = start
+                while ci < end {
+                    let key_h = cards_line_count(ctx.print(items[ci].key), KV_KEY, col_w).to_i64() * CARDS_KV_KEY_LEADING
+                    let value_h = cards_line_count(ctx.print(items[ci].value), KV_VALUE, col_w).to_i64() * KV_LEADING
+                    let cell_h = key_h + value_h
+                    if cell_h > row_h { row_h = cell_h }
+                    ci = ci + 1
+                }
+                row_heights.push(row_h)
+            }
+
+            // A single row (plus the title when it is the first row) must fit
+            // a fresh continuation page.
+            for rh in row_heights {
+                if rh > space.fresh { fail Error.BlockTooLarge { index: index } }
+            }
+            let first_min = title_h + row_heights[0]
+            if first_min > space.fresh { fail Error.BlockTooLarge { index: index } }
+
+            let new_page = first_min > space.current
+            let first_cap = if new_page { space.fresh } else { space.current }
+
+            // Pack rows into piece 0 (with the title), then continuation pieces.
+            let piece_starts: Vec<u64> = []
+            let piece_ends: Vec<u64> = []
+            let first_end = 0u64
+            let first_h = title_h
+            while first_end < n_rows {
+                let rh = row_heights[first_end]
+                let add = if first_end > 0 { CARDS_KV_ROW_GAP + rh } else { rh }
+                if first_h + add > first_cap { break }
+                first_h = first_h + add
+                first_end = first_end + 1
+            }
+            if first_end == 0 { fail Error.BlockTooLarge { index: index } }
+            piece_starts.push(0u64)
+            piece_ends.push(first_end)
+
+            let row = first_end
+            while row < n_rows {
+                let end_row = row
+                let piece_h: i64 = 0
+                while end_row < n_rows {
+                    let rh = row_heights[end_row]
+                    let add = if end_row > row { CARDS_KV_ROW_GAP + rh } else { rh }
+                    if piece_h + add > space.fresh { break }
+                    piece_h = piece_h + add
+                    end_row = end_row + 1
+                }
+                if end_row == row { fail Error.BlockTooLarge { index: index } }
+                piece_starts.push(row)
+                piece_ends.push(end_row)
+                row = end_row
+            }
+
+            let pieces = std.Vec.filled<BlockPiece>(piece_starts.len(), BlockPiece { height: 0i64, ops: [] })
+            let p = 0u64
+            while p < piece_starts.len() {
+                let start_row = piece_starts[p]
+                let end_row = piece_ends[p]
+                let ops: Vec<Op> = []
+                let y: i64 = 0
+                if p == 0 {
+                    let (_, t_ops) = plan_block_title(title, ctx, BLOCK_TITLE_GAP)
+                    for op in move t_ops { ops.push(op) }
+                    y = title_h
+                }
+
+                let r = start_row
+                while r < end_row {
+                    if r > start_row { y = y + CARDS_KV_ROW_GAP }
+                    let cell_start = r * cols
+                    let cell_end = if cell_start + cols < items.len() { cell_start + cols } else { items.len() }
+                    let ci = cell_start
+                    while ci < cell_end {
+                        let x = (ci - cell_start).to_i64() * (col_w + CARDS_COL_GAP)
+
+                        let key_t = ctx.print(items[ci].key)
+                        if key_t.bytes.len() > 0 {
+                            let key_spans: Vec<Span> = []
+                            KV_KEY.wrap(key_t, KV_KEY.em(col_w), 0, ALL_LINES, mut key_spans)
+                            let li = 0u64
+                            for span in key_spans {
+                                if span.a < span.b {
+                                    ops.push(Op.Text {
+                                        x: x,
+                                        y: y + li.to_i64() * CARDS_KV_KEY_LEADING,
+                                        text: key_t.line(span),
+                                        style: KV_KEY,
+                                        color: GRAY,
+                                    })
+                                }
+                                li = li + 1
+                            }
+                        }
+                        let key_h = cards_line_count(key_t, KV_KEY, col_w).to_i64() * CARDS_KV_KEY_LEADING
+
+                        let value_t = ctx.print(items[ci].value)
+                        if value_t.bytes.len() > 0 {
+                            let value_spans: Vec<Span> = []
+                            KV_VALUE.wrap(value_t, KV_VALUE.em(col_w), 0, ALL_LINES, mut value_spans)
+                            let vi = 0u64
+                            for span in value_spans {
+                                if span.a < span.b {
+                                    ops.push(Op.Text {
+                                        x: x,
+                                        y: y + key_h + vi.to_i64() * KV_LEADING,
+                                        text: value_t.line(span),
+                                        style: KV_VALUE,
+                                        color: INK,
+                                    })
+                                }
+                                vi = vi + 1
+                            }
+                        }
+                        ci = ci + 1
+                    }
+                    y = y + row_heights[r]
+                    r = r + 1
+                }
+                pieces[p] = BlockPiece { height: y, ops: move ops }
+                p = p + 1
+            }
+
+            BlockPlan { new_page: new_page, pieces: move pieces }
+        },
+        _ => fail Error.InvalidPlan { index: index },
+    }
 }
