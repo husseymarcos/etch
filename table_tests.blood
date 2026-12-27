@@ -1,0 +1,905 @@
+namespace etch
+
+// ── Table planner tests ───────────────────────────────────────────────────
+
+priv fn tt_assets() -> Assets {
+    Assets { pictures: [], logo: .None, image_slots: [] }
+}
+
+priv fn tt_doc(blocks: Vec<Block>) -> Document {
+    Document {
+        title: "Test",
+        subtitle: "",
+        brand: Brand.default(),
+        page: PageSpec.default(),
+        footer: FooterSpec.default(),
+        blocks: blocks.clone(),
+    }
+}
+
+priv fn tt_table(title: str, columns: Vec<str>, rows: Vec<Vec<str>>) -> Block {
+    let align: Vec<Option<Align>> = []
+    for _ in 0u64..columns.len() { align.push(.None) }
+    Block.Table {
+        title: title.clone(),
+        columns: columns.clone(),
+        rows: rows.clone(),
+        align: align,
+        signed: [],
+        badges: [],
+    }
+}
+
+priv fn tt_table_with(title: str, columns: Vec<str>, rows: Vec<Vec<str>>, align: Vec<Option<Align>>, signed: Vec<u64>, badges: Vec<BadgeSpec>) -> Block {
+    Block.Table {
+        title: title.clone(),
+        columns: columns.clone(),
+        rows: rows.clone(),
+        align: align.clone(),
+        signed: signed.clone(),
+        badges: badges.clone(),
+    }
+}
+
+priv fn tt_find_text(piece: BlockPiece, s: str) -> Option<(i64, i64, TextStyle, Color)> {
+    let want = std.bytes.of_str(s)
+    for i in 0u64..piece.ops.len() {
+        let op = piece.ops[i]
+        match op {
+            .Text { x, y, text, style, color } => {
+                if same(text.bytes, want) { return .Some((x, y, style, color)) }
+            },
+            _ => (),
+        }
+    }
+    .None
+}
+
+priv fn tt_count_text(piece: BlockPiece, s: str) -> u64 {
+    let want = std.bytes.of_str(s)
+    let n = 0u64
+    for i in 0u64..piece.ops.len() {
+        let op = piece.ops[i]
+        match op {
+            .Text { text, .. } => {
+                if same(text.bytes, want) { n = n + 1 }
+            },
+            _ => (),
+        }
+    }
+    n
+}
+
+priv fn tt_count_style(piece: BlockPiece, style: TextStyle) -> u64 {
+    let n = 0u64
+    for i in 0u64..piece.ops.len() {
+        let op = piece.ops[i]
+        match op {
+            .Text { text, style: st, .. } => {
+                if st == style && text.bytes.len() > 0 { n = n + 1 }
+            },
+            _ => (),
+        }
+    }
+    n
+}
+
+priv fn tt_count_color(piece: BlockPiece, style: TextStyle, color: Color) -> u64 {
+    let n = 0u64
+    for i in 0u64..piece.ops.len() {
+        let op = piece.ops[i]
+        match op {
+            .Text { text, style: st, color: c, .. } => {
+                if st == style && c == color && text.bytes.len() > 0 { n = n + 1 }
+            },
+            _ => (),
+        }
+    }
+    n
+}
+
+priv fn tt_pills(piece: BlockPiece) -> Vec<(i64, i64, i64, i64, Color)> {
+    let out: Vec<(i64, i64, i64, i64, Color)> = []
+    for i in 0u64..piece.ops.len() {
+        let op = piece.ops[i]
+        match op {
+            .Pill { x, y, w, h, color } => out.push((x, y, w, h, color)),
+            _ => (),
+        }
+    }
+    out
+}
+
+priv fn tt_rects(piece: BlockPiece, color: Color) -> Vec<(i64, i64, i64, i64)> {
+    let out: Vec<(i64, i64, i64, i64)> = []
+    for i in 0u64..piece.ops.len() {
+        let op = piece.ops[i]
+        match op {
+            .Rect { x, y, w, h, color: c } => {
+                if c == color { out.push((x, y, w, h)) }
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+priv fn tt_check_bounds(plan: BlockPlan, content_w: i64) {
+    for k in 0u64..plan.pieces.len() {
+        let piece = plan.pieces[k]
+        assert piece.height >= 0
+        for i in 0u64..piece.ops.len() {
+            let op = piece.ops[i]
+            match op {
+                .Rect { x, y, w, h, .. } | .Pill { x, y, w, h, .. } | .Image { x, y, w, h, .. } => {
+                    assert x >= 0 && y >= 0 && w >= 0 && h >= 0
+                    assert x + w <= content_w && y + h <= piece.height
+                },
+                .Text { x, y, text, style, .. } => {
+                    let w = style.measure(text)
+                    assert x >= 0 && y >= 0
+                    assert x + w <= content_w && y + style.size <= piece.height
+                },
+            }
+        }
+    }
+}
+
+priv fn tt_plan_error(doc: Document, current: i64, fresh: i64) -> Error {
+    let assets = tt_assets()
+    let _ = prepare_texts(doc, mut assets)
+    let ctx = layout_ctx(doc, assets)
+    try {
+        let _ = plan_table(0u64, doc, ctx, BlockSpace { current: current, fresh: fresh }, assets)?
+        Error.InvalidLayout
+    } catch {
+        Error.BadImage { .. } => Error.BadImage { path: "" },
+        Error.TooManyColumns => Error.TooManyColumns,
+        Error.BlockTooLarge { index } => Error.BlockTooLarge { index: index },
+        Error.Io { .. } => Error.Io { path: "" },
+        Error.InvalidPlan { index } => Error.InvalidPlan { index: index },
+        Error.InvalidLayout => Error.InvalidLayout,
+    }
+}
+
+test "fit_columns shares need-based widths" {
+    let a = fit_columns([100i64, 300i64], 800)
+    let ea: Vec<i64> = [200i64, 600i64]
+    assert a == ea
+    let b = fit_columns([100i64, 5000i64, 5000i64], 1100)
+    let eb: Vec<i64> = [100i64, 500i64, 500i64]
+    assert b == eb
+    let c = fit_columns([300i64, 300i64, 300i64], 600)
+    let ec: Vec<i64> = [200i64, 200i64, 200i64]
+    assert c == ec
+}
+
+test "table fills width, auto-aligns figures, wraps and repeats title once" {
+    let cols: Vec<str> = ["Concept", "Current", "Notes"]
+    let rows: Vec<Vec<str>> = [
+        ["Debit rate", "1.20%", "Lower than before"],
+        ["Credit", "-0.40%", "At risk of delay"],
+    ]
+    let block = tt_table("Rate comparison", cols, rows)
+    let doc = tt_doc([block])
+    let assets = tt_assets()
+    assert prepare_texts(doc, mut assets) == 0u64
+    let ctx = layout_ctx(doc, assets)
+    let space = BlockSpace { current: ctx.fresh, fresh: ctx.fresh }
+    let plan = plan_table(0u64, doc, ctx, space, assets)?
+    assert !plan.new_page
+    assert plan.pieces.len() >= 1
+    tt_check_bounds(plan, ctx.content_w)
+    let p0 = plan.pieces[0]
+    let title_h = BLOCK_TITLE.size + BLOCK_TITLE_GAP
+    let header_h = TABLE_LEADING + 2 * TABLE_PAD_Y
+    // Title drawn once, at top-left in accent.readable().
+    assert tt_find_text(p0, "Rate comparison") == .Some((0, 0, BLOCK_TITLE, ctx.accent.readable()))
+    // Header bar starts below the title and spans the content width.
+    let accent_rects = tt_rects(p0, ctx.accent)
+    assert accent_rects.len() == 1
+    assert accent_rects[0] == (0, title_h, ctx.content_w, header_h)
+    // Header text uses accent.on() and TABLE_HEAD.
+    let concept = tt_find_text(p0, "Concept") ?? (-1, -1, TABLE_BODY, INK)
+    assert concept.2 == TABLE_HEAD && concept.3 == ctx.accent.on()
+    assert concept.0 == TABLE_PAD_X
+    // All three columns are figure columns when non-empty values are figures:
+    // Current is auto-right, Concept/Notes stay left.
+    let cur_head = tt_find_text(p0, "Current") ?? (-1, -1, TABLE_BODY, INK)
+    let cur_val = tt_find_text(p0, "1.20%") ?? (-1, -1, TABLE_BODY, INK)
+    assert cur_head.2 == TABLE_HEAD && cur_val.2 == TABLE_BODY
+    assert cur_head.0 + TABLE_HEAD.measure(Printed { bytes: std.bytes.of_str("Current") }) == cur_val.0 + TABLE_BODY.measure(Printed { bytes: std.bytes.of_str("1.20%") })
+    let concept_val = tt_find_text(p0, "Debit rate") ?? (-1, -1, TABLE_BODY, INK)
+    assert concept_val.0 == concept.0
+    let notes_head = tt_find_text(p0, "Notes") ?? (-1, -1, TABLE_BODY, INK)
+    assert notes_head.0 > concept_val.0
+    // Second row gets a stripe; odd row index 1.
+    let stripes = tt_rects(p0, ctx.accent.tint(6))
+    assert stripes.len() == 1
+    assert stripes[0] == (0, title_h + header_h + header_h, ctx.content_w, header_h)
+    // Row text is in ink.
+    assert tt_find_text(p0, "Debit rate") == .Some((concept.0, title_h + header_h + TABLE_PAD_Y, TABLE_BODY, INK))
+}
+
+test "explicit alignment overrides auto; badge columns stay left-aligned" {
+    let cols: Vec<str> = ["Name", "Value", "Status"]
+    let rows: Vec<Vec<str>> = [["A", "12", "Active"], ["B", "-3", "Lost"]]
+    let align: Vec<Option<Align>> = [.Some(Align.Right), .None, .Some(Align.Right)]
+    let badges: Vec<BadgeSpec> = [BadgeSpec { column: 2, pairs: [("Active", GREEN)] }]
+    let block = tt_table_with("", cols, rows, align, [], badges)
+    let doc = tt_doc([block])
+    let assets = tt_assets()
+    let _ = prepare_texts(doc, mut assets)
+    let ctx = layout_ctx(doc, assets)
+    let space = BlockSpace { current: ctx.fresh, fresh: ctx.fresh }
+    let plan = plan_table(0u64, doc, ctx, space, assets)?
+    tt_check_bounds(plan, ctx.content_w)
+    let p0 = plan.pieces[0]
+    // Explicit right on Name: header and body "A" share the same right edge.
+    let h_name = tt_find_text(p0, "Name") ?? (0, 0, TABLE_BODY, INK)
+    let b_a = tt_find_text(p0, "A") ?? (0, 0, TABLE_BODY, INK)
+    let name_w = TABLE_HEAD.measure(Printed { bytes: std.bytes.of_str("Name") })
+    let a_w = TABLE_BODY.measure(Printed { bytes: std.bytes.of_str("A") })
+    assert h_name.0 + name_w == b_a.0 + a_w
+    // Value auto-aligns right because every non-empty body cell is a figure.
+    let h_val = tt_find_text(p0, "Value") ?? (0, 0, TABLE_BODY, INK)
+    let b_val = tt_find_text(p0, "12") ?? (0, 0, TABLE_BODY, INK)
+    let val_w = TABLE_HEAD.measure(Printed { bytes: std.bytes.of_str("Value") })
+    let b_val_w = TABLE_BODY.measure(Printed { bytes: std.bytes.of_str("12") })
+    assert h_val.0 + val_w == b_val.0 + b_val_w
+    // Badge column ignores explicit right: header at column left and pill at
+    // the same left x; badge text starts one badge pad further.
+    let h_status = tt_find_text(p0, "Status") ?? (0, 0, TABLE_BODY, INK)
+    let pills = tt_pills(p0)
+    assert pills.len() == 2
+    assert h_status.0 == pills[0].0
+    let active = tt_find_text(p0, "Active") ?? (0, 0, TABLE_BODY, INK)
+    assert active.0 == h_status.0 + BADGE_PAD
+    assert active.2 == BADGE
+    assert active.3 == GREEN.readable()
+    assert pills[0].4 == GREEN.tint(13)
+    assert pills[0].3 == BADGE_H
+    // The first unlisted value gets the first auto palette color (blue).
+    assert (tt_find_text(p0, "Lost") ?? (0, 0, TABLE_BODY, INK)).2 == BADGE
+    assert (tt_find_text(p0, "Lost") ?? (0, 0, TABLE_BODY, INK)).3 == BLUE.readable()
+    assert pills[1].4 == BLUE.tint(13)
+}
+
+test "signed columns color positive green, negative red, zero and text ink" {
+    let cols: Vec<str> = ["Label", "Delta"]
+    let rows: Vec<Vec<str>> = [
+        ["Up", "+12.5%"],
+        ["Down", "-4.0%"],
+        ["Flat", "0.0%"],
+        ["Text", "n/a"],
+    ]
+    let align: Vec<Option<Align>> = [.None, .Some(Align.Right)]
+    let block = tt_table_with("", cols, rows, align, [1u64], [])
+    let doc = tt_doc([block])
+    let assets = tt_assets()
+    let _ = prepare_texts(doc, mut assets)
+    let ctx = layout_ctx(doc, assets)
+    let space = BlockSpace { current: ctx.fresh, fresh: ctx.fresh }
+    let plan = plan_table(0u64, doc, ctx, space, assets)?
+    tt_check_bounds(plan, ctx.content_w)
+    let p0 = plan.pieces[0]
+    let pos = tt_find_text(p0, "+12.5%") ?? (0, 0, TABLE_BODY, INK)
+    assert pos.2 == TABLE_BODY && pos.3 == GREEN
+    assert (tt_find_text(p0, "-4.0%") ?? (0, 0, TABLE_BODY, INK)).3 == RED
+    assert (tt_find_text(p0, "0.0%") ?? (0, 0, TABLE_BODY, INK)).3 == INK
+    assert (tt_find_text(p0, "n/a") ?? (0, 0, TABLE_BODY, INK)).3 == INK
+    assert (tt_find_text(p0, "Up") ?? (0, 0, TABLE_BODY, INK)).3 == INK
+}
+
+test "badges use custom colors, auto palette order, and repeat consistently" {
+    let cols: Vec<str> = ["Label", "Status"]
+    let rows: Vec<Vec<str>> = [
+        ["1", "Active"],
+        ["2", "Pending"],
+        ["3", "Lost"],
+        ["4", "Pending"],
+        ["5", "Other"],
+        ["6", "Lost"],
+    ]
+    let badges: Vec<BadgeSpec> = [BadgeSpec { column: 1, pairs: [("Lost", RED)] }]
+    let block = tt_table_with("", cols, rows, [], [], badges)
+    let doc = tt_doc([block])
+    let assets = tt_assets()
+    let _ = prepare_texts(doc, mut assets)
+    let ctx = layout_ctx(doc, assets)
+    let space = BlockSpace { current: ctx.fresh, fresh: ctx.fresh }
+    let plan = plan_table(0u64, doc, ctx, space, assets)?
+    tt_check_bounds(plan, ctx.content_w)
+    let p0 = plan.pieces[0]
+    let pills = tt_pills(p0)
+    assert pills.len() == 6
+    assert pills[0].4 == BLUE.tint(13)
+    assert pills[1].4 == PURPLE.tint(13)
+    assert pills[2].4 == RED.tint(13)
+    assert pills[3].4 == PURPLE.tint(13)
+    assert pills[4].4 == TEAL.tint(13)
+    assert pills[5].4 == RED.tint(13)
+    for p in pills { assert p.3 == BADGE_H }
+    assert (tt_find_text(p0, "Active") ?? (0, 0, TABLE_BODY, INK)).2 == BADGE
+    assert (tt_find_text(p0, "Active") ?? (0, 0, TABLE_BODY, INK)).3 == BLUE.readable()
+    assert (tt_find_text(p0, "Pending") ?? (0, 0, TABLE_BODY, INK)).3 == PURPLE.readable()
+    assert (tt_find_text(p0, "Lost") ?? (0, 0, TABLE_BODY, INK)).3 == RED.readable()
+    assert (tt_find_text(p0, "Other") ?? (0, 0, TABLE_BODY, INK)).3 == TEAL.readable()
+}
+
+test "wide badge falls back to wrapped plain text; line breaks never badge" {
+    let long_text = std.bytes.Bytes.new()
+    for _ in 0u64..80u64 { long_text.push_byte('W') }
+    let long = long_text.to_str()?
+    let cols: Vec<str> = ["Status"]
+    let rows: Vec<Vec<str>> = [[long.clone()], ["OK"]]
+    let badges: Vec<BadgeSpec> = [BadgeSpec { column: 0, pairs: [] }]
+    let block = tt_table_with("", cols, rows, [], [], badges)
+    let doc = tt_doc([block])
+    let assets = tt_assets()
+    let _ = prepare_texts(doc, mut assets)
+    let ctx = layout_ctx(doc, assets)
+    let space = BlockSpace { current: ctx.fresh, fresh: ctx.fresh }
+    let plan = plan_table(0u64, doc, ctx, space, assets)?
+    tt_check_bounds(plan, ctx.content_w)
+    let p0 = plan.pieces[0]
+    // Only the short value gets a pill; the over-wide value wraps as body text.
+    assert tt_pills(p0).len() == 1
+    assert tt_pills(p0)[0].4 == PURPLE.tint(13)
+    assert (tt_find_text(p0, "OK") ?? (0, 0, TABLE_BODY, INK)).2 == BADGE
+    assert (tt_find_text(p0, "OK") ?? (0, 0, TABLE_BODY, INK)).3 == PURPLE.readable()
+    assert tt_count_style(p0, TABLE_BODY) > 1
+    assert tt_find_text(p0, long) == .None
+
+    // A newline in a badge cell forces plain wrapped text and no pill.
+    let rows2: Vec<Vec<str>> = [["Active\nNow"]]
+    let badges2: Vec<BadgeSpec> = [BadgeSpec { column: 0, pairs: [("Active\nNow", GREEN)] }]
+    let block2 = tt_table_with("", ["Status"], rows2, [], [], badges2)
+    let doc2 = tt_doc([block2])
+    let assets2 = tt_assets()
+    let _ = prepare_texts(doc2, mut assets2)
+    let ctx2 = layout_ctx(doc2, assets2)
+    let plan2 = plan_table(0u64, doc2, ctx2, BlockSpace { current: ctx2.fresh, fresh: ctx2.fresh }, assets2)?
+    tt_check_bounds(plan2, ctx2.content_w)
+    let q0 = plan2.pieces[0]
+    assert tt_pills(q0).len() == 0
+    assert (tt_find_text(q0, "Active") ?? (0, 0, TABLE_BODY, INK)).2 == TABLE_BODY
+    assert (tt_find_text(q0, "Active") ?? (0, 0, TABLE_BODY, INK)).3 == INK
+    assert (tt_find_text(q0, "Now") ?? (0, 0, TABLE_BODY, INK)).2 == TABLE_BODY
+}
+
+test "badge auto palette caps at 64 values and falls back to gray" {
+    let cols: Vec<str> = ["Status"]
+    let rows: Vec<Vec<str>> = []
+    for i in 0u64..65u64 {
+        let label = "V$i"
+        rows.push([label])
+    }
+    let badges: Vec<BadgeSpec> = [BadgeSpec { column: 0, pairs: [] }]
+    let block = tt_table_with("", cols, rows, [], [], badges)
+    let doc = tt_doc([block])
+    let assets = tt_assets()
+    let _ = prepare_texts(doc, mut assets)
+    let ctx = layout_ctx(doc, assets)
+    // Large artificial capacity keeps all 65 rows in one piece.
+    let plan = plan_table(0u64, doc, ctx, BlockSpace { current: 300000, fresh: 300000 }, assets)?
+    tt_check_bounds(plan, ctx.content_w)
+    assert plan.pieces.len() == 1
+    let p0 = plan.pieces[0]
+    let pills = tt_pills(p0)
+    assert pills.len() == 65
+    assert pills[0].4 == BLUE.tint(13)
+    assert pills[6].4 == GRAY.tint(13)
+    assert pills[7].4 == BLUE.tint(13)
+    assert pills[63].4 == BLUE.tint(13)
+    assert pills[64].4 == GRAY.tint(13)
+    assert (tt_find_text(p0, "V64") ?? (0, 0, TABLE_BODY, INK)).3 == GRAY
+    assert (tt_find_text(p0, "V0") ?? (0, 0, TABLE_BODY, INK)).3 == BLUE.readable()
+}
+
+test "empty rows table renders header only" {
+    let cols: Vec<str> = ["Concept", "Amount"]
+    let rows: Vec<Vec<str>> = []
+    let block = tt_table("", cols, rows)
+    let doc = tt_doc([block])
+    let assets = tt_assets()
+    let _ = prepare_texts(doc, mut assets)
+    let ctx = layout_ctx(doc, assets)
+    let space = BlockSpace { current: ctx.fresh, fresh: ctx.fresh }
+    let plan = plan_table(0u64, doc, ctx, space, assets)?
+    tt_check_bounds(plan, ctx.content_w)
+    assert !plan.new_page
+    assert plan.pieces.len() == 1
+    let p0 = plan.pieces[0]
+    assert p0.height == TABLE_LEADING + 2 * TABLE_PAD_Y
+    assert tt_rects(p0, ctx.accent).len() == 1
+    assert tt_rects(p0, ctx.accent.tint(6)).len() == 0
+    assert tt_find_text(p0, "Concept") != .None
+    assert tt_find_text(p0, "Amount") != .None
+    assert tt_count_style(p0, TABLE_BODY) == 0
+    assert tt_pills(p0).len() == 0
+}
+
+test "start-on-current-page rule needs header plus one body row" {
+    // Empty rows: header only must fit current.
+    let block = tt_table("", ["A"], [])
+    let doc = tt_doc([block])
+    let assets = tt_assets()
+    let _ = prepare_texts(doc, mut assets)
+    let ctx = layout_ctx(doc, assets)
+    let header_h = TABLE_LEADING + 2 * TABLE_PAD_Y
+    let plan_a = plan_table(0u64, doc, ctx, BlockSpace { current: header_h, fresh: 30000 }, assets)?
+    assert !plan_a.new_page
+    assert plan_a.pieces.len() == 1
+    let plan_b = plan_table(0u64, doc, ctx, BlockSpace { current: header_h - 1, fresh: 30000 }, assets)?
+    assert plan_b.new_page
+    assert plan_b.pieces[0].height == header_h
+
+    // One row: header + full row must fit current, otherwise new page.
+    let rows: Vec<Vec<str>> = [["first"], ["second"]]
+    let block2 = tt_table("", ["A"], rows)
+    let doc2 = tt_doc([block2])
+    let assets2 = tt_assets()
+    let _ = prepare_texts(doc2, mut assets2)
+    let ctx2 = layout_ctx(doc2, assets2)
+    let need = 2 * header_h
+    let fit = plan_table(0u64, doc2, ctx2, BlockSpace { current: need, fresh: 30000 }, assets2)?
+    assert !fit.new_page
+    // First row fits on current; second moves to a continuation piece.
+    assert fit.pieces.len() == 2
+    assert fit.pieces[0].height == need
+    assert fit.pieces[1].height == need
+    let moved = plan_table(0u64, doc2, ctx2, BlockSpace { current: need - 1, fresh: 30000 }, assets2)?
+    assert moved.new_page
+    // Both rows fit the fresh page together.
+    assert moved.pieces.len() == 1
+    assert moved.pieces[0].height == 3 * header_h
+
+    // With a title, the title counts toward the start-on-current requirement.
+    let block3 = tt_table("Title", ["A"], [["row"]])
+    let doc3 = tt_doc([block3])
+    let assets3 = tt_assets()
+    let _ = prepare_texts(doc3, mut assets3)
+    let ctx3 = layout_ctx(doc3, assets3)
+    let title_h = BLOCK_TITLE.size + BLOCK_TITLE_GAP
+    let need3 = title_h + 2 * header_h
+    let fit3 = plan_table(0u64, doc3, ctx3, BlockSpace { current: need3, fresh: 30000 }, assets3)?
+    assert !fit3.new_page
+    let moved3 = plan_table(0u64, doc3, ctx3, BlockSpace { current: need3 - 1, fresh: 30000 }, assets3)?
+    assert moved3.new_page
+}
+
+test "many rows paginate with repeated headers, stripes, and title once" {
+    let cols: Vec<str> = ["A", "B"]
+    let rows: Vec<Vec<str>> = []
+    for i in 0u64..20u64 {
+        rows.push(["r$i", "x$i"])
+    }
+    let block = tt_table("Table title", cols, rows)
+    let doc = tt_doc([block])
+    let assets = tt_assets()
+    let _ = prepare_texts(doc, mut assets)
+    let ctx = layout_ctx(doc, assets)
+    let fresh = 12000i64
+    let plan = plan_table(0u64, doc, ctx, BlockSpace { current: fresh, fresh: fresh }, assets)?
+    tt_check_bounds(plan, ctx.content_w)
+    assert plan.pieces.len() >= 3
+    let title_n = 0u64
+    let stripes_n = 0u64
+    let rows_seen = 0u64
+    for k in 0u64..plan.pieces.len() {
+        let piece = plan.pieces[k]
+        assert piece.height <= fresh
+        assert tt_count_text(piece, "A") == 1
+        assert tt_count_text(piece, "B") == 1
+        title_n = title_n + tt_count_text(piece, "Table title")
+        stripes_n = stripes_n + tt_rects(piece, ctx.accent.tint(6)).len()
+        if k > 0 {
+            assert tt_find_text(piece, "Table title") == .None
+            // Header bar at the top of continuation pieces.
+            let accent_rects = tt_rects(piece, ctx.accent)
+            assert accent_rects.len() == 1
+            assert accent_rects[0].1 == 0
+        }
+        for r in 0u64..20u64 {
+            rows_seen = rows_seen + tt_count_text(piece, "r$r")
+        }
+    }
+    assert title_n == 1
+    assert rows_seen == 20u64
+    assert stripes_n == 10
+}
+
+test "tall row splits across pieces with repeated headers and resumed text" {
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..10u64 {
+        if i > 0 { b.push_byte(10u8) }
+        b.push_str("L$i")
+    }
+    let tall = b.to_str()?
+    let cols: Vec<str> = ["Note", "Tag"]
+    let rows: Vec<Vec<str>> = [[tall.clone(), "X"]]
+    let block = tt_table("", cols, rows)
+    let doc = tt_doc([block])
+    let assets = tt_assets()
+    let _ = prepare_texts(doc, mut assets)
+    let ctx = layout_ctx(doc, assets)
+    let fresh = 8000i64
+    let plan = plan_table(0u64, doc, ctx, BlockSpace { current: fresh, fresh: fresh }, assets)?
+    tt_check_bounds(plan, ctx.content_w)
+    assert plan.new_page
+    assert plan.pieces.len() == 3
+    // Header repeats on every piece.
+    for k in 0u64..3u64 {
+        let piece = plan.pieces[k]
+        assert tt_count_text(piece, "Note") == 1
+        assert tt_count_text(piece, "Tag") == 1
+        assert piece.height <= fresh
+    }
+    let p0 = plan.pieces[0]
+    let p1 = plan.pieces[1]
+    let p2 = plan.pieces[2]
+    assert tt_find_text(p0, "L0") != .None
+    assert tt_find_text(p0, "L3") != .None
+    assert tt_find_text(p0, "L4") == .None
+    assert tt_find_text(p1, "L4") != .None
+    assert tt_find_text(p1, "L7") != .None
+    assert tt_find_text(p1, "L8") == .None
+    assert tt_find_text(p2, "L8") != .None
+    assert tt_find_text(p2, "L9") != .None
+    // Non-wrapping second column appears only in the first slice.
+    assert tt_count_text(p0, "X") == 1
+    assert tt_count_text(p1, "X") == 0
+    assert tt_count_text(p2, "X") == 0
+    let total = 0u64
+    for k in 0u64..3u64 {
+        for i in 0u64..10u64 {
+            total = total + tt_count_text(plan.pieces[k], "L$i")
+        }
+    }
+    assert total == 10u64
+}
+
+test "split odd row keeps stripes and continued wrapped words exactly once" {
+    let words = std.bytes.Bytes.new()
+    for i in 0u64..100u64 {
+        if i > 0 { words.push_byte(32u8) }
+        words.push_str("w$i")
+    }
+    let text = words.to_str()?
+    let cols: Vec<str> = ["Short", "Long"]
+    let rows: Vec<Vec<str>> = [["first", "one"], [text.clone(), "two"]]
+    let block = tt_table("", cols, rows)
+    let doc = tt_doc([block])
+    let assets = tt_assets()
+    let _ = prepare_texts(doc, mut assets)
+    let ctx = layout_ctx(doc, assets)
+    let fresh = 6000i64
+    let plan = plan_table(0u64, doc, ctx, BlockSpace { current: fresh, fresh: fresh }, assets)?
+    tt_check_bounds(plan, ctx.content_w)
+    assert plan.pieces.len() >= 3
+    let lines: Vec<str> = []
+    let stripes = 0u64
+    for k in 0u64..plan.pieces.len() {
+        let piece = plan.pieces[k]
+        assert tt_count_text(piece, "Short") == 1
+        assert tt_count_text(piece, "Long") == 1
+        stripes = stripes + tt_rects(piece, ctx.accent.tint(6)).len()
+        for i in 0u64..piece.ops.len() {
+            let op = piece.ops[i]
+            match op {
+                .Text { text, style, .. } => {
+                    if style == TABLE_BODY {
+                        // Skip the other column's short first-row cells and
+                        // the single-line "two" cell.
+                        let s = std.text.from_utf8(text.bytes.to_vec())?
+                        if s != "first" && s != "one" && s != "two" {
+                            lines.push(s)
+                        }
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    let expected = text.clone()
+    assert std.text.join(lines, " ") == expected
+    // Row 1 is odd: each of its slices is striped.
+    assert stripes == plan.pieces.len() - 1
+}
+
+test "too many columns is an error; thin columns still fit" {
+    let wide_cols: Vec<str> = []
+    for _ in 0u64..70u64 { wide_cols.push("value") }
+    let block = tt_table("", wide_cols, [])
+    let err = tt_plan_error(tt_doc([block]), 30000, 71100)
+    match err {
+        Error.TooManyColumns => (),
+        _ => assert false,
+    }
+    let thin_cols: Vec<str> = []
+    let thin_row: Vec<str> = []
+    for _ in 0u64..30u64 {
+        thin_cols.push("1")
+        thin_row.push("1")
+    }
+    let block2 = tt_table("", thin_cols, [thin_row])
+    let doc = tt_doc([block2])
+    let assets = tt_assets()
+    let _ = prepare_texts(doc, mut assets)
+    let ctx = layout_ctx(doc, assets)
+    let plan = plan_table(0u64, doc, ctx, BlockSpace { current: ctx.fresh, fresh: ctx.fresh }, assets)?
+    tt_check_bounds(plan, ctx.content_w)
+    assert plan.pieces.len() >= 1
+}
+
+test "huge title or header is BlockTooLarge with the block index" {
+    let lines = std.bytes.Bytes.new()
+    for _ in 0u64..200u64 { lines.push_str("line\n") }
+    let huge = lines.to_str()?
+    let text_block = Block.Text { title: "Intro", text: "Hello" }
+    let table_block = tt_table(huge, ["A"], [["x"]])
+    let doc = tt_doc([text_block, table_block])
+    let err = tt_plan_error_index(doc, 1u64)
+    match err {
+        Error.BlockTooLarge { index } => assert index == 1u64,
+        _ => assert false,
+    }
+
+    let huge_header = std.bytes.Bytes.new()
+    for _ in 0u64..200u64 { huge_header.push_str("head\n") }
+    let header = huge_header.to_str()?
+    let table2 = tt_table("", [header], [["x"]])
+    let doc2 = tt_doc([table2])
+    let err2 = tt_plan_error_index(doc2, 0u64)
+    match err2 {
+        Error.BlockTooLarge { index } => assert index == 0u64,
+        _ => assert false,
+    }
+}
+
+priv fn tt_plan_error_index(doc: Document, index: u64) -> Error {
+    let assets = tt_assets()
+    let _ = prepare_texts(doc, mut assets)
+    let ctx = layout_ctx(doc, assets)
+    try {
+        let _ = plan_table(index, doc, ctx, BlockSpace { current: 71100, fresh: 71100 }, assets)?
+        Error.InvalidLayout
+    } catch {
+        Error.BadImage { .. } => Error.BadImage { path: "" },
+        Error.TooManyColumns => Error.TooManyColumns,
+        Error.BlockTooLarge { index: i } => Error.BlockTooLarge { index: i },
+        Error.Io { .. } => Error.Io { path: "" },
+        Error.InvalidPlan { index: i } => Error.InvalidPlan { index: i },
+        Error.InvalidLayout => Error.InvalidLayout,
+    }
+}
+
+test "header wraps when squeezed and column bounds stay inside content width" {
+    let long_head = std.bytes.Bytes.new()
+    for i in 0u64..40u64 {
+        if i > 0 { long_head.push_byte(32u8) }
+        long_head.push_str("Header")
+    }
+    let head = long_head.to_str()?
+    let long_word = std.bytes.Bytes.new()
+    for _ in 0u64..140u64 { long_word.push_byte('W') }
+    let word = long_word.to_str()?
+    let cols: Vec<str> = [head.clone(), "Wide"]
+    let rows: Vec<Vec<str>> = [["x", word.clone()]]
+    let block = tt_table("", cols, rows)
+    let doc = tt_doc([block])
+    let assets = tt_assets()
+    let _ = prepare_texts(doc, mut assets)
+    let ctx = layout_ctx(doc, assets)
+    let space = BlockSpace { current: ctx.fresh, fresh: ctx.fresh }
+    let plan = plan_table(0u64, doc, ctx, space, assets)?
+    tt_check_bounds(plan, ctx.content_w)
+    let p0 = plan.pieces[0]
+    // Header wrapped onto at least two lines, so the header bar is taller
+    // than a single-line row.
+    let accent_rects = tt_rects(p0, ctx.accent)
+    assert accent_rects.len() == 1
+    assert accent_rects[0].3 > TABLE_LEADING + 2 * TABLE_PAD_Y
+    assert tt_count_style(p0, TABLE_HEAD) > 2
+}
+
+test "flow_document paginates a multi-page table and keeps headers per page" {
+    let cols: Vec<str> = ["Item", "Delta", "Status"]
+    let rows: Vec<Vec<str>> = []
+    for i in 0u64..40u64 {
+        let delta = if i % 3 == 0 { "+$10.00" } else if i % 3 == 1 { "-$5.50" } else { "$0.00" }
+        let status = if i % 2 == 0 { "Active" } else { "Lost" }
+        rows.push(["Item number $i with a description", delta, status])
+    }
+    let align: Vec<Option<Align>> = [.None, .Some(Align.Right), .None]
+    let badges: Vec<BadgeSpec> = [BadgeSpec { column: 2, pairs: [("Lost", RED)] }]
+    let table = tt_table_with("Summary table", cols, rows, align, [1u64], badges)
+    let doc = tt_doc([table])
+    let assets = tt_assets()
+    let (pages, count, lost) = flow_document(doc, mut assets)?
+    assert count >= 2u64
+    assert pages.len() == count
+    assert lost == 0u64
+    let header_seen_pages = 0u64
+    let stripes = 0u64
+    let pills = 0u64
+    let accent = Brand.default().color
+    for k in 0u64..pages.len() {
+        let page = pages[k]
+        let has_head = false
+        for i in 0u64..page.ops.len() {
+            let op = page.ops[i]
+            match op {
+                .Rect { x, y, w, h, color } => {
+                    assert x >= 0 && y >= 0 && w >= 0 && h >= 0
+                    assert x + w <= 59500 && y + h <= 84200
+                    if color == accent.tint(6) { stripes = stripes + 1 }
+                },
+                .Pill { x, y, w, h, .. } => {
+                    assert x >= 0 && y >= 0 && w >= 0 && h >= 0
+                    assert x + w <= 59500 && y + h <= 84200
+                    pills = pills + 1
+                },
+                .Text { x, y, text, style, .. } => {
+                    let w = style.measure(text)
+                    assert x >= 0 && y >= 0
+                    assert x + w <= 59500 && y + style.size <= 84200
+                    if style == TABLE_HEAD && same(text.bytes, std.bytes.of_str("Item")) { has_head = true }
+                },
+                .Image { .. } => assert false,
+            }
+        }
+        if has_head { header_seen_pages = header_seen_pages + 1 }
+    }
+    assert header_seen_pages >= 2u64
+    assert stripes > 0u64
+    assert pills == 40u64
+}
+
+test "render produces a valid deterministic PDF for a table" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let cols: Vec<str> = ["Item", "Delta", "Status"]
+        let rows: Vec<Vec<str>> = [
+            ["One", "+$10.00", "Active"],
+            ["Two", "-$5.50", "Lost"],
+        ]
+        let align: Vec<Option<Align>> = [.None, .Some(Align.Right), .None]
+        let badges: Vec<BadgeSpec> = [BadgeSpec { column: 2, pairs: [("Lost", RED)] }]
+        let table = tt_table_with("Summary", cols, rows, align, [1u64], badges)
+        let doc = tt_doc([table])
+        let assets = tt_assets()
+        let r1 = render(doc, assets)?
+        let r2 = render(doc, assets)?
+        assert r1.pages == 1u64
+        assert r1.pages == r2.pages
+        assert same(r1.pdf, r2.pdf)
+        assert r1.lost == 0u64
+        let start = std.bytes.of_str("%PDF-1.4")
+        let end = std.bytes.of_str("%%EOF")
+        assert same(r1.pdf[0..start.len()], start)
+        assert same(r1.pdf[r1.pdf.len() - end.len()..r1.pdf.len()], end)
+    }
+}
+
+test "validation rejects short table rows before planning" {
+    let input = r#"{"title":"T","blocks":[{"type":"table","columns":["A","B"],"rows":[["1"]]}]}"#
+    let e = try {
+        let _ = parse_document(std.bytes.of_str(input))?
+        DocError { path: "", message: "no error" }
+    } catch {
+        DocError { path, message } => DocError { path: path.clone(), message: message.clone() },
+    }
+    assert e.path == "/blocks/0/rows/0"
+    assert e.message.contains("expected 2 cells")
+}
+
+test "split row draws signed and badge cells only on its first piece" {
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..9u64 {
+        if i > 0 { b.push_byte(10u8) }
+        b.push_str("T$i")
+    }
+    let tall = b.to_str()?
+    let cols: Vec<str> = ["Tall", "Delta", "Status"]
+    let rows: Vec<Vec<str>> = [[tall.clone(), "+5%", "Active"]]
+    let badges: Vec<BadgeSpec> = [BadgeSpec { column: 2, pairs: [("Active", GREEN)] }]
+    let block = tt_table_with("", cols, rows, [], [1u64], badges)
+    let doc = tt_doc([block])
+    let assets = tt_assets()
+    let _ = prepare_texts(doc, mut assets)
+    let ctx = layout_ctx(doc, assets)
+    let fresh = 8000i64
+    let plan = plan_table(0u64, doc, ctx, BlockSpace { current: fresh, fresh: fresh }, assets)?
+    tt_check_bounds(plan, ctx.content_w)
+    assert plan.pieces.len() >= 3
+    let signed_n = 0u64
+    let badge_n = 0u64
+    let pill_n = 0u64
+    for k in 0u64..plan.pieces.len() {
+        let piece = plan.pieces[k]
+        assert tt_count_text(piece, "Tall") == 1
+        assert tt_count_text(piece, "Delta") == 1
+        assert tt_count_text(piece, "Status") == 1
+        assert tt_count_text(piece, "T0") == 0 || k == 0
+        let plus = tt_find_text(piece, "+5%")
+        if plus is .Some(p) {
+            assert k == 0
+            assert p.2 == TABLE_BODY && p.3 == GREEN
+            signed_n = signed_n + 1
+        }
+        let active = tt_find_text(piece, "Active")
+        if active is .Some(a) {
+            assert k == 0
+            assert a.2 == BADGE && a.3 == GREEN.readable()
+            badge_n = badge_n + 1
+        }
+        let pills = tt_pills(piece)
+        if k == 0 {
+            assert pills.len() == 1 && pills[0].4 == GREEN.tint(13)
+        } else {
+            assert pills.len() == 0
+        }
+        pill_n = pill_n + pills.len()
+    }
+    assert signed_n == 1u64 && badge_n == 1u64 && pill_n == 1u64
+}
+
+test "table plans are deterministic" {
+    let cols: Vec<str> = ["Name", "Amount", "Status"]
+    let rows: Vec<Vec<str>> = [
+        ["one", "+1.00", "Active"],
+        ["two", "-2.00", "Lost"],
+        ["three", "0.00", "Pending"],
+        ["four", "1,234.50", "Active"],
+    ]
+    let badges: Vec<BadgeSpec> = [BadgeSpec { column: 2, pairs: [("Active", GREEN)] }]
+    let block = tt_table_with("T", cols, rows, [], [1u64], badges)
+    let doc = tt_doc([block])
+    let assets = tt_assets()
+    let _ = prepare_texts(doc, mut assets)
+    let ctx = layout_ctx(doc, assets)
+    let space = BlockSpace { current: 12000, fresh: 12000 }
+    let a = plan_table(0u64, doc, ctx, space, assets)?
+    let b = plan_table(0u64, doc, ctx, space, assets)?
+    assert a.new_page == b.new_page
+    assert a.pieces.len() == b.pieces.len()
+    for k in 0u64..a.pieces.len() {
+        let pa = a.pieces[k]
+        let pb = b.pieces[k]
+        assert pa.height == pb.height
+        assert pa.ops.len() == pb.ops.len()
+        for i in 0u64..pa.ops.len() {
+            let oa = pa.ops[i]
+            let ob = pb.ops[i]
+            match oa {
+                .Rect { x, y, w, h, color } => {
+                    match ob {
+                        .Rect { x: x2, y: y2, w: w2, h: h2, color: c2 } => {
+                            assert x == x2 && y == y2 && w == w2 && h == h2 && color == c2
+                        },
+                        _ => assert false,
+                    }
+                },
+                .Pill { x, y, w, h, color } => {
+                    match ob {
+                        .Pill { x: x2, y: y2, w: w2, h: h2, color: c2 } => {
+                            assert x == x2 && y == y2 && w == w2 && h == h2 && color == c2
+                        },
+                        _ => assert false,
+                    }
+                },
+                .Text { x, y, text, style, color } => {
+                    match ob {
+                        .Text { x: x2, y: y2, text: t2, style: s2, color: c2 } => {
+                            assert x == x2 && y == y2 && style == s2 && color == c2
+                            assert same(text.bytes, t2.bytes)
+                        },
+                        _ => assert false,
+                    }
+                },
+                .Image { .. } => assert false,
+            }
+        }
+    }
+}
