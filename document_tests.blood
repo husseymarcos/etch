@@ -1,0 +1,466 @@
+namespace etch
+
+priv fn dt_error(input: str) -> DocError {
+    try {
+        let _ = parse_document(std.bytes.of_str(input))?
+        DocError { path: "", message: "no error" }
+    } catch {
+        DocError { path: p, message: m } => DocError { path: p, message: m }
+    }
+}
+
+priv fn dt_expect(input: str, path: str, needle: str) {
+    let e = dt_error(input)
+    assert e.path == path
+    assert e.message.contains(needle)
+}
+
+test "minimal document gets all defaults" {
+    let doc = parse_document(std.bytes.of_str(r#"{"title":"Hello","blocks":[]}"#))?
+    assert doc.title == "Hello"
+    assert doc.subtitle == ""
+    assert doc.brand.color == Color { r: 21u8, g: 17u8, b: 14u8 }
+    assert doc.brand.color == DEFAULT_COLOR
+    assert doc.brand.logo == ""
+    assert doc.page.size == PageSize.A4
+    assert !doc.page.landscape
+    assert doc.footer.text == ""
+    assert doc.footer.audit == ""
+    assert doc.footer.page_numbers
+    assert doc.blocks.len() == 0
+    assert Brand.default().color == DEFAULT_COLOR
+    assert Brand.default().logo == ""
+    assert PageSpec.default().size == PageSize.A4
+    assert !PageSpec.default().landscape
+    assert FooterSpec.default().text == ""
+    assert FooterSpec.default().audit == ""
+    assert FooterSpec.default().page_numbers
+}
+
+test "full example parses all six blocks and resolved columns" {
+    let doc = parse_document(std.bytes.of_str(r##"{"title":"Savings Proposal","subtitle":"Prepared for Comercio Sur · March 2026","brand":{"color":"#15110e","logo":"brand/logo.png"},"page":{"size":"a4","landscape":false},"footer":{"text":"Comercio Sur · Confidential","audit":"Generated 2026-03-01 · Ref ET-1042","page_numbers":true},"blocks":[{"type":"text","title":"Overview","text":"Paragraph one.\n\nParagraph two."},{"type":"kpis","title":"Monthly savings","items":[{"label":"Current monthly cost","value":"$ 420.000"},{"label":"Proposed cost","value":"$ 295.000"},{"label":"Monthly savings","value":"+$ 125.000","tone":"positive"}]},{"type":"callout","title":"Recommended plan","body":"Save $ 125.000 per month with the proposed rates.","tone":"positive"},{"type":"keyvalue","title":"Customer","columns":2,"items":[{"key":"Prepared for","value":"Comercio Sur S.A."},{"key":"Date","value":"March 2026"}]},{"type":"table","title":"Rate comparison","columns":["Concept","Current","Proposed","Diff","Status"],"rows":[["Debit rate","1.20%","0.80%","-0.40%","Active"],["Credit 1 payment","3.15%","2.10%","-1.05%","At risk"]],"align":["left","right","right","right","left"],"signed":["Diff"],"badges":{"Status":{"Active":"green","At risk":"amber"}}},{"type":"image","src":"assets/chart.png","caption":"Monthly cost, 2026"}]}"##))?
+    assert doc.title == "Savings Proposal"
+    assert doc.subtitle == "Prepared for Comercio Sur · March 2026"
+    assert doc.brand.color == Color { r: 21u8, g: 17u8, b: 14u8 }
+    assert doc.brand.logo == "brand/logo.png"
+    assert doc.page.size == PageSize.A4
+    assert !doc.page.landscape
+    assert doc.footer.text == "Comercio Sur · Confidential"
+    assert doc.footer.audit == "Generated 2026-03-01 · Ref ET-1042"
+    assert doc.footer.page_numbers
+    assert doc.blocks.len() == 6
+    match doc.blocks[0] {
+        .Text { title, text } => {
+            assert title == "Overview"
+            assert text == "Paragraph one.\n\nParagraph two."
+        },
+        _ => assert false,
+    }
+    match doc.blocks[1] {
+        .Kpis { title, items } => {
+            assert title == "Monthly savings"
+            assert items.len() == 3
+            assert items[0].label == "Current monthly cost"
+            assert items[0].value == "$ 420.000"
+            assert items[0].tone == Tone.Neutral
+            assert items[1].label == "Proposed cost"
+            assert items[1].value == "$ 295.000"
+            assert items[1].tone == Tone.Neutral
+            assert items[2].label == "Monthly savings"
+            assert items[2].value == "+$ 125.000"
+            assert items[2].tone == Tone.Positive
+        },
+        _ => assert false,
+    }
+    match doc.blocks[2] {
+        .Callout { title, body, tone } => {
+            assert title == "Recommended plan"
+            assert body == "Save $ 125.000 per month with the proposed rates."
+            assert tone == Tone.Positive
+        },
+        _ => assert false,
+    }
+    match doc.blocks[3] {
+        .KeyValue { title, columns, items } => {
+            assert title == "Customer"
+            assert columns == 2u8
+            assert items.len() == 2
+            assert items[0].key == "Prepared for"
+            assert items[0].value == "Comercio Sur S.A."
+            assert items[1].key == "Date"
+            assert items[1].value == "March 2026"
+        },
+        _ => assert false,
+    }
+    match doc.blocks[4] {
+        .Table { title, columns, rows, align, signed, badges } => {
+            assert title == "Rate comparison"
+            assert columns.len() == 5
+            assert columns[0] == "Concept"
+            assert columns[4] == "Status"
+            assert rows.len() == 2
+            assert rows[0].len() == 5
+            assert rows[0][0] == "Debit rate"
+            assert rows[0][4] == "Active"
+            assert rows[1][2] == "2.10%"
+            assert align.len() == 5
+            assert align[0] == .Some(Align.Left)
+            assert align[1] == .Some(Align.Right)
+            assert align[2] == .Some(Align.Right)
+            assert align[3] == .Some(Align.Right)
+            assert align[4] == .Some(Align.Left)
+            assert signed == [3u64]
+            assert badges.len() == 1
+            assert badges[0].column == 4u64
+            assert badges[0].pairs.len() == 2
+            assert badges[0].pairs[0].0 == "Active"
+            assert badges[0].pairs[0].1 == GREEN
+            assert badges[0].pairs[1].0 == "At risk"
+            assert badges[0].pairs[1].1 == AMBER
+        },
+        _ => assert false,
+    }
+    match doc.blocks[5] {
+        .Image { src, caption } => {
+            assert src == "assets/chart.png"
+            assert caption == "Monthly cost, 2026"
+        },
+        _ => assert false,
+    }
+}
+
+test "block defaults: optional titles, tones, columns, caption, align, signed, badges" {
+    let doc = parse_document(std.bytes.of_str(r#"{"title":"Defaults","blocks":[{"type":"text","text":"Hi"},{"type":"kpis","items":[{"label":"L","value":"V"}]},{"type":"callout","body":"Body"},{"type":"keyvalue","items":[{"key":"K","value":""}]},{"type":"table","columns":["A","B"],"rows":[]},{"type":"image","src":"no/such/file.png"}]}"#))?
+    assert doc.blocks.len() == 6
+    match doc.blocks[0] {
+        .Text { title, text } => {
+            assert title == ""
+            assert text == "Hi"
+        },
+        _ => assert false,
+    }
+    match doc.blocks[1] {
+        .Kpis { title, items } => {
+            assert title == ""
+            assert items.len() == 1
+            assert items[0].tone == Tone.Neutral
+        },
+        _ => assert false,
+    }
+    match doc.blocks[2] {
+        .Callout { title, body, tone } => {
+            assert title == ""
+            assert body == "Body"
+            assert tone == Tone.Neutral
+        },
+        _ => assert false,
+    }
+    match doc.blocks[3] {
+        .KeyValue { title, columns, items } => {
+            assert title == ""
+            assert columns == 2u8
+            assert items.len() == 1
+            assert items[0].key == "K"
+            assert items[0].value == ""
+        },
+        _ => assert false,
+    }
+    match doc.blocks[4] {
+        .Table { title, columns, rows, align, signed, badges } => {
+            assert title == ""
+            assert columns.len() == 2
+            assert rows.len() == 0
+            assert align.len() == 2
+            assert align[0] == .None
+            assert align[1] == .None
+            assert signed.len() == 0
+            assert badges.len() == 0
+        },
+        _ => assert false,
+    }
+    match doc.blocks[5] {
+        .Image { src, caption } => {
+            assert src == "no/such/file.png"
+            assert caption == ""
+        },
+        _ => assert false,
+    }
+}
+
+test "explicit brand, page, footer values and document mutability" {
+    let doc = parse_document(std.bytes.of_str(r#"{"title":"T","subtitle":"S","brand":{"color":"red","logo":"x.png"},"page":{"size":"letter","landscape":true},"footer":{"text":"F","audit":"A","page_numbers":false},"blocks":[]}"#))?
+    assert doc.title == "T"
+    assert doc.subtitle == "S"
+    assert doc.brand.color == RED
+    assert doc.brand.logo == "x.png"
+    assert doc.page.size == PageSize.Letter
+    assert doc.page.landscape
+    assert doc.footer.text == "F"
+    assert doc.footer.audit == "A"
+    assert !doc.footer.page_numbers
+    doc.brand.color = BLUE
+    doc.brand.logo = "overridden.png"
+    doc.page.size = PageSize.Letter
+    doc.page.landscape = true
+    assert doc.brand.color == BLUE
+    assert doc.brand.logo == "overridden.png"
+    assert doc.page.size == PageSize.Letter
+    assert doc.page.landscape
+}
+
+test "table resolves signed and badges columns and accepts arbitrary badge value keys" {
+    let doc = parse_document(std.bytes.of_str(r##"{"title":"T","blocks":[{"type":"table","columns":["Name","Delta","Status"],"rows":[["A","+1","At/risk~1"],["B","-2","Done"]],"align":["left","right","left"],"signed":["Delta"],"badges":{"Status":{"At/risk~1":"#abc","Done":"green"}}}]}"##))?
+    match doc.blocks[0] {
+        .Table { columns, rows, align, signed, badges, .. } => {
+            assert columns.len() == 3
+            assert rows.len() == 2
+            assert rows[0][2] == "At/risk~1"
+            assert rows[1][2] == "Done"
+            assert align[0] == .Some(Align.Left)
+            assert align[1] == .Some(Align.Right)
+            assert align[2] == .Some(Align.Left)
+            assert signed == [1u64]
+            assert badges.len() == 1
+            assert badges[0].column == 2u64
+            assert badges[0].pairs.len() == 2
+            assert badges[0].pairs[0].0 == "At/risk~1"
+            assert badges[0].pairs[0].1 == Color { r: 170u8, g: 187u8, b: 204u8 }
+            assert badges[0].pairs[1].0 == "Done"
+            assert badges[0].pairs[1].1 == GREEN
+        },
+        _ => assert false,
+    }
+}
+
+test "accepts all tones, keyvalue column range, 4 KPIs, and empty rows" {
+    let doc = parse_document(std.bytes.of_str(r#"{"title":"Valid","blocks":[{"type":"kpis","items":[{"label":"a","value":"1","tone":"neutral"},{"label":"b","value":"2","tone":"positive"},{"label":"c","value":"3","tone":"negative"},{"label":"d","value":"4","tone":"warning"}]},{"type":"keyvalue","columns":1,"items":[{"key":"k","value":""}]},{"type":"keyvalue","columns":3,"items":[{"key":"k","value":"v"}]},{"type":"table","columns":["A","B"],"rows":[],"align":["left","right"],"signed":[],"badges":{}},{"type":"image","src":"a.png","caption":"Cap"},{"type":"text","title":"","text":"Body"}]}"#))?
+    assert doc.blocks.len() == 6
+    match doc.blocks[0] {
+        .Kpis { items, .. } => {
+            assert items.len() == 4
+            assert items[0].tone == Tone.Neutral
+            assert items[1].tone == Tone.Positive
+            assert items[2].tone == Tone.Negative
+            assert items[3].tone == Tone.Warning
+        },
+        _ => assert false,
+    }
+    match doc.blocks[1] {
+        .KeyValue { columns, .. } => assert columns == 1u8,
+        _ => assert false,
+    }
+    match doc.blocks[2] {
+        .KeyValue { columns, .. } => assert columns == 3u8,
+        _ => assert false,
+    }
+    match doc.blocks[3] {
+        .Table { rows, align, signed, badges, .. } => {
+            assert rows.len() == 0
+            assert align[0] == .Some(Align.Left)
+            assert align[1] == .Some(Align.Right)
+            assert signed.len() == 0
+            assert badges.len() == 0
+        },
+        _ => assert false,
+    }
+    match doc.blocks[4] {
+        .Image { src, caption } => {
+            assert src == "a.png"
+            assert caption == "Cap"
+        },
+        _ => assert false,
+    }
+    match doc.blocks[5] {
+        .Text { title, text } => {
+            assert title == ""
+            assert text == "Body"
+        },
+        _ => assert false,
+    }
+}
+
+test "validation performs no file I/O for missing assets" {
+    let doc = parse_document(std.bytes.of_str(r#"{"title":"IO","brand":{"logo":"definitely/missing/logo.png"},"blocks":[{"type":"image","src":"definitely/missing/image.png"}]}"#))?
+    assert doc.brand.logo == "definitely/missing/logo.png"
+    match doc.blocks[0] {
+        .Image { src, .. } => assert src == "definitely/missing/image.png",
+        _ => assert false,
+    }
+}
+
+test "rejects malformed JSON and non-object roots at root pointer" {
+    dt_expect("{", "/", "invalid JSON")
+    dt_expect("", "/", "invalid JSON")
+    dt_expect(r#"{"title":"Hello","blocks":[]} trailing"#, "/", "invalid JSON")
+    dt_expect("[]", "/", "expected object")
+    dt_expect("42", "/", "expected object")
+    dt_expect(r#""hi""#, "/", "expected object")
+    dt_expect("true", "/", "expected object")
+    dt_expect("null", "/", "expected object")
+}
+
+test "rejects missing, empty, and mistyped title, subtitle, and blocks" {
+    dt_expect(r#"{"blocks":[]}"#, "/title", "missing required field")
+    dt_expect(r#"{"title":"","blocks":[]}"#, "/title", "must not be empty")
+    dt_expect(r#"{"title":7,"blocks":[]}"#, "/title", "expected string")
+    dt_expect(r#"{"title":true,"blocks":[]}"#, "/title", "expected string")
+    dt_expect(r#"{"title":null,"blocks":[]}"#, "/title", "expected string")
+    dt_expect(r#"{"title":[],"blocks":[]}"#, "/title", "expected string")
+    dt_expect(r#"{"title":{},"blocks":[]}"#, "/title", "expected string")
+    dt_expect(r#"{"title":"T"}"#, "/blocks", "missing required field")
+    dt_expect(r#"{"title":"T","blocks":{}}"#, "/blocks", "expected array")
+    dt_expect(r#"{"title":"T","subtitle":5,"blocks":[]}"#, "/subtitle", "expected string")
+    dt_expect(r#"{"title":"T","subtitle":false,"blocks":[]}"#, "/subtitle", "expected string")
+    dt_expect(r#"{"title":"T","subtitle":null,"blocks":[]}"#, "/subtitle", "expected string")
+    let ok = parse_document(std.bytes.of_str(r#"{"title":"T","subtitle":"","blocks":[]}"#))?
+    assert ok.subtitle == ""
+}
+
+test "rejects unknown keys at every schema level with escaped pointers" {
+    dt_expect(r#"{"title":"T","blocks":[],"extra":true}"#, "/extra", "unknown key")
+    dt_expect(r#"{"title":"T","blocks":[],"a/b~c":true}"#, "/a~1b~0c", "unknown key")
+    dt_expect(r#"{"title":"T","brand":{"bogus":1},"blocks":[]}"#, "/brand/bogus", "unknown key")
+    dt_expect(r#"{"title":"T","page":{"bogus":1},"blocks":[]}"#, "/page/bogus", "unknown key")
+    dt_expect(r#"{"title":"T","footer":{"bogus":1},"blocks":[]}"#, "/footer/bogus", "unknown key")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"text","text":"x","bogus":1}]}"#, "/blocks/0/bogus", "unknown key")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"text","text":"x","x/y~z":1}]}"#, "/blocks/0/x~1y~0z", "unknown key")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"image","src":"a.png","title":"nope"}]}"#, "/blocks/0/title", "unknown key")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"kpis","items":[{"label":"a","value":"b","extra":1}]}]}"#, "/blocks/0/items/0/extra", "unknown key")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"keyvalue","items":[{"key":"a","value":"b","extra":1}]}]}"#, "/blocks/0/items/0/extra", "unknown key")
+}
+
+test "rejects wrong types at field paths" {
+    dt_expect(r#"{"title":"T","brand":[],"blocks":[]}"#, "/brand", "expected object")
+    dt_expect(r#"{"title":"T","brand":{"color":5},"blocks":[]}"#, "/brand/color", "expected string")
+    dt_expect(r#"{"title":"T","brand":{"logo":7},"blocks":[]}"#, "/brand/logo", "expected string")
+    dt_expect(r#"{"title":"T","page":"a4","blocks":[]}"#, "/page", "expected object")
+    dt_expect(r#"{"title":"T","page":{"size":5},"blocks":[]}"#, "/page/size", "expected string")
+    dt_expect(r#"{"title":"T","page":{"landscape":"true"},"blocks":[]}"#, "/page/landscape", "expected boolean")
+    dt_expect(r#"{"title":"T","page":{"landscape":1},"blocks":[]}"#, "/page/landscape", "expected boolean")
+    dt_expect(r#"{"title":"T","footer":[],"blocks":[]}"#, "/footer", "expected object")
+    dt_expect(r#"{"title":"T","footer":{"text":5},"blocks":[]}"#, "/footer/text", "expected string")
+    dt_expect(r#"{"title":"T","footer":{"audit":false},"blocks":[]}"#, "/footer/audit", "expected string")
+    dt_expect(r#"{"title":"T","footer":{"page_numbers":"yes"},"blocks":[]}"#, "/footer/page_numbers", "expected boolean")
+    dt_expect(r#"{"title":"T","blocks":[1]}"#, "/blocks/0", "expected object")
+    dt_expect(r#"{"title":"T","blocks":[[]]}"#, "/blocks/0", "expected object")
+    dt_expect(r#"{"title":"T","blocks":[{"type":1,"text":"x"}]}"#, "/blocks/0/type", "expected string")
+}
+
+test "rejects invalid enums and colors naming values and allowed choices" {
+    dt_expect(r#"{"title":"T","brand":{"color":"chartreuse"},"blocks":[]}"#, "/brand/color", "invalid color \"chartreuse\"")
+    dt_expect(r##"{"title":"T","brand":{"color":"#12345"},"blocks":[]}"##, "/brand/color", "#12345")
+    dt_expect(r#"{"title":"T","brand":{"color":"chartreuse"},"blocks":[]}"#, "/brand/color", "navy")
+    dt_expect(r#"{"title":"T","page":{"size":"a3"},"blocks":[]}"#, "/page/size", "invalid page size \"a3\"")
+    dt_expect(r#"{"title":"T","page":{"size":"a3"},"blocks":[]}"#, "/page/size", "a4")
+    dt_expect(r#"{"title":"T","page":{"size":"a3"},"blocks":[]}"#, "/page/size", "letter")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"chart"}]}"#, "/blocks/0/type", "unknown block type \"chart\"")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"chart"}]}"#, "/blocks/0/type", "kpis")
+    dt_expect(r#"{"title":"T","blocks":[{"type":""}]}"#, "/blocks/0/type", "unknown block type")
+    dt_expect(r#"{"title":"T","blocks":[{}]}"#, "/blocks/0/type", "missing required field")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"kpis","items":[{"label":"L","value":"V","tone":"great"}]}]}"#, "/blocks/0/items/0/tone", "invalid tone \"great\"")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"kpis","items":[{"label":"L","value":"V","tone":"great"}]}]}"#, "/blocks/0/items/0/tone", "positive")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"callout","body":"B","tone":"loud"}]}"#, "/blocks/0/tone", "invalid tone \"loud\"")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"callout","body":"B","tone":3}]}"#, "/blocks/0/tone", "expected string")
+}
+
+test "validates KPI counts, items, and fields" {
+    dt_expect(r#"{"title":"T","blocks":[{"type":"kpis","items":[]}]}"#, "/blocks/0/items", "1 to 4")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"kpis","items":[]}]}"#, "/blocks/0/items", "got 0")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"kpis","items":[{"label":"a","value":"1"},{"label":"b","value":"2"},{"label":"c","value":"3"},{"label":"d","value":"4"},{"label":"e","value":"5"}]}]}"#, "/blocks/0/items", "got 5")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"kpis","items":{}}]}"#, "/blocks/0/items", "expected array")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"kpis"}]}"#, "/blocks/0/items", "missing required field")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"kpis","items":[1]}]}"#, "/blocks/0/items/0", "expected object")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"kpis","items":[{"value":"V"}]}]}"#, "/blocks/0/items/0/label", "missing required field")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"kpis","items":[{"label":"","value":"V"}]}]}"#, "/blocks/0/items/0/label", "must not be empty")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"kpis","items":[{"label":"L","value":""}]}]}"#, "/blocks/0/items/0/value", "must not be empty")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"kpis","items":[{"label":"L","value":7}]}]}"#, "/blocks/0/items/0/value", "expected string")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"kpis","items":[{"label":"L","value":"V","tone":3}]}]}"#, "/blocks/0/items/0/tone", "expected string")
+}
+
+test "validates callout body and fields" {
+    dt_expect(r#"{"title":"T","blocks":[{"type":"callout"}]}"#, "/blocks/0/body", "missing required field")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"callout","body":""}]}"#, "/blocks/0/body", "must not be empty")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"callout","body":5}]}"#, "/blocks/0/body", "expected string")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"callout","body":"B","title":5}]}"#, "/blocks/0/title", "expected string")
+}
+
+test "validates keyvalue columns and items" {
+    dt_expect(r#"{"title":"T","blocks":[{"type":"keyvalue","items":[]}]}"#, "/blocks/0/items", "at least 1")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"keyvalue"}]}"#, "/blocks/0/items", "missing required field")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"keyvalue","items":{}}]}"#, "/blocks/0/items", "expected array")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"keyvalue","columns":0,"items":[{"key":"k","value":"v"}]}]}"#, "/blocks/0/columns", "between 1 and 3")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"keyvalue","columns":0,"items":[{"key":"k","value":"v"}]}]}"#, "/blocks/0/columns", "got 0")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"keyvalue","columns":4,"items":[{"key":"k","value":"v"}]}]}"#, "/blocks/0/columns", "got 4")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"keyvalue","columns":2.5,"items":[{"key":"k","value":"v"}]}]}"#, "/blocks/0/columns", "got 2.5")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"keyvalue","columns":2.0,"items":[{"key":"k","value":"v"}]}]}"#, "/blocks/0/columns", "got 2.0")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"keyvalue","columns":"2","items":[{"key":"k","value":"v"}]}]}"#, "/blocks/0/columns", "expected integer")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"keyvalue","items":[1]}]}"#, "/blocks/0/items/0", "expected object")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"keyvalue","items":[{"value":"v"}]}]}"#, "/blocks/0/items/0/key", "missing required field")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"keyvalue","items":[{"key":"","value":"v"}]}]}"#, "/blocks/0/items/0/key", "must not be empty")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"keyvalue","items":[{"key":"k"}]}]}"#, "/blocks/0/items/0/value", "missing required field")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"keyvalue","items":[{"key":"k","value":7}]}]}"#, "/blocks/0/items/0/value", "expected string")
+}
+
+test "validates table columns, rows, widths, and cells" {
+    dt_expect(r#"{"title":"T","blocks":[{"type":"table","columns":[],"rows":[]}]}"#, "/blocks/0/columns", "at least 1")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"table","rows":[]}]}"#, "/blocks/0/columns", "missing required field")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"table","columns":"A","rows":[]}]}"#, "/blocks/0/columns", "expected array")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"table","columns":["A",2],"rows":[]}]}"#, "/blocks/0/columns/1", "expected string")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"table","columns":["A",""],"rows":[]}]}"#, "/blocks/0/columns/1", "must not be empty")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"table","columns":["A","B","A"],"rows":[]}]}"#, "/blocks/0/columns/2", "duplicate column name")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"table","columns":["A"]}]}"#, "/blocks/0/rows", "missing required field")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"table","columns":["A"],"rows":{}}]}"#, "/blocks/0/rows", "expected array")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"table","columns":["A"],"rows":[42]}]}"#, "/blocks/0/rows/0", "expected array")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"table","columns":["A","B"],"rows":[["1","2"],["3"]]}]}"#, "/blocks/0/rows/1", "expected 2 cells")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"table","columns":["A","B"],"rows":[["1","2"],["3"]]}]}"#, "/blocks/0/rows/1", "got 1")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"table","columns":["A","B"],"rows":[["1","2","3"]]}]}"#, "/blocks/0/rows/0", "got 3")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"table","columns":["A","B"],"rows":[["1","2"],["3",4]]}]}"#, "/blocks/0/rows/1/1", "expected string")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"table","columns":["A","B","C"],"rows":[["1","2","3"],["1","2","3"],["1","2",null]]}]}"#, "/blocks/0/rows/2/2", "expected string")
+}
+
+test "validates table align, signed, and badges" {
+    dt_expect(r#"{"title":"T","blocks":[{"type":"table","columns":["A","B"],"rows":[],"align":"left"}]}"#, "/blocks/0/align", "expected array")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"table","columns":["A","B"],"rows":[],"align":["left"]}]}"#, "/blocks/0/align", "expected 2 align entries")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"table","columns":["A","B"],"rows":[],"align":["left","center"]}]}"#, "/blocks/0/align/1", "invalid align \"center\"")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"table","columns":["A","B"],"rows":[],"align":["left","center"]}]}"#, "/blocks/0/align/1", "left or right")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"table","columns":["A","B"],"rows":[],"align":[1,"right"]}]}"#, "/blocks/0/align/0", "expected string")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"table","columns":["A","B"],"rows":[],"signed":"B"}]}"#, "/blocks/0/signed", "expected array")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"table","columns":["A","B"],"rows":[],"signed":[1]}]}"#, "/blocks/0/signed/0", "expected string")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"table","columns":["A","B"],"rows":[],"signed":["Nope"]}]}"#, "/blocks/0/signed/0", "unknown signed column \"Nope\"")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"table","columns":["A","B"],"rows":[],"signed":["B","B"]}]}"#, "/blocks/0/signed/1", "duplicate signed column \"B\"")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"table","columns":["A","B"],"rows":[],"badges":[]}]}"#, "/blocks/0/badges", "expected object")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"table","columns":["A","B"],"rows":[],"badges":{"Nope":{"x":"green"}}}]}"#, "/blocks/0/badges/Nope", "unknown badges column \"Nope\"")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"table","columns":["A","B"],"rows":[],"badges":{"a/b~c":{"x":"green"}}}]}"#, "/blocks/0/badges/a~1b~0c", "unknown badges column")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"table","columns":["A","B"],"rows":[],"badges":{"B":"green"}}]}"#, "/blocks/0/badges/B", "expected object")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"table","columns":["A","B"],"rows":[],"badges":{"B":{"":"green"}}}]}"#, "/blocks/0/badges/B/", "must not be empty")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"table","columns":["A","B"],"rows":[],"badges":{"B":{"x":"chartreuse"}}}]}"#, "/blocks/0/badges/B/x", "invalid badge color \"chartreuse\"")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"table","columns":["A","B"],"rows":[],"badges":{"B":{"x":7}}}]}"#, "/blocks/0/badges/B/x", "expected string")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"table","columns":["A","B"],"rows":[],"badges":{"B":{"At/risk~1":"nope"}}}]}"#, "/blocks/0/badges/B/At~1risk~01", "invalid badge color")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"table","columns":["Diff","Status"],"rows":[],"signed":["Diff"],"badges":{"Diff":{"x":"green"}}}]}"#, "/blocks/0/badges/Diff", "cannot be both signed and badges")
+}
+
+test "validates text and image blocks" {
+    dt_expect(r#"{"title":"T","blocks":[{"type":"text"}]}"#, "/blocks/0/text", "missing required field")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"text","text":""}]}"#, "/blocks/0/text", "must not be empty")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"text","text":5}]}"#, "/blocks/0/text", "expected string")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"text","title":5,"text":"Hi"}]}"#, "/blocks/0/title", "expected string")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"image"}]}"#, "/blocks/0/src", "missing required field")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"image","src":""}]}"#, "/blocks/0/src", "must not be empty")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"image","src":5}]}"#, "/blocks/0/src", "expected string")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"image","src":"a.png","caption":5}]}"#, "/blocks/0/caption", "expected string")
+}
+
+test "reports the first error deterministically in schema order" {
+    dt_expect(r#"{"title":"","subtitle":5,"blocks":[]}"#, "/title", "must not be empty")
+    dt_expect(r#"{"title":"T","subtitle":5,"brand":{"color":"chartreuse"},"blocks":[]}"#, "/subtitle", "expected string")
+    dt_expect(r#"{"title":"T","brand":{"color":"chartreuse"},"page":{"size":"a3"},"blocks":[]}"#, "/brand/color", "invalid color")
+    dt_expect(r#"{"title":"T","page":{"size":"a3"},"footer":{"page_numbers":"no"},"blocks":[]}"#, "/page/size", "invalid page size")
+    dt_expect(r#"{"title":"T","footer":{"page_numbers":"no"},"blocks":"x"}"#, "/footer/page_numbers", "expected boolean")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"text","text":""},{"type":"chart"}]}"#, "/blocks/0/text", "must not be empty")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"text","text":"ok"},{"type":"text","text":""}]}"#, "/blocks/1/text", "must not be empty")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"kpis","items":[{"label":"","value":"v"},{"label":"l","value":""}]}]}"#, "/blocks/0/items/0/label", "must not be empty")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"keyvalue","columns":0,"items":[]}]}"#, "/blocks/0/columns", "between 1 and 3")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"table","columns":["A"],"rows":[[2]],"align":["bad"]}]}"#, "/blocks/0/rows/0/0", "expected string")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"table","columns":["A"],"rows":[],"align":["bad"],"signed":["Nope"]}]}"#, "/blocks/0/align/0", "invalid align")
+    dt_expect(r#"{"title":"T","blocks":[{"type":"table","columns":["A"],"rows":[],"signed":["Nope"],"badges":{"Nope":{"x":"red"}}}]}"#, "/blocks/0/signed/0", "unknown signed column")
+}

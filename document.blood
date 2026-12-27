@@ -1,0 +1,628 @@
+namespace etch
+
+/// Visual weight of KPI cards, callouts, and value text.
+@derive(Copy, Eq, Show)
+pub enum Tone {
+    Neutral
+    Positive
+    Negative
+    Warning
+}
+
+@derive(Copy, Eq, Show)
+pub enum PageSize {
+    A4
+    Letter
+}
+
+@derive(Copy, Eq, Show)
+pub enum Align {
+    Left
+    Right
+}
+
+/// Accent color and optional logo path (relative to the input file).
+pub struct Brand {
+    pub color: Color
+    pub logo: str
+}
+
+/// Page geometry. CLI `--size` and `--landscape` override these fields.
+pub struct PageSpec {
+    pub size: PageSize
+    pub landscape: bool
+}
+
+/// Footer chrome shown on every page.
+pub struct FooterSpec {
+    pub text: str
+    pub audit: str
+    pub page_numbers: bool
+}
+
+pub struct Kpi {
+    pub label: str
+    pub value: str
+    pub tone: Tone
+}
+
+pub struct KeyValueItem {
+    pub key: str
+    pub value: str
+}
+
+/// A badges column with its column resolved to an index.
+pub struct BadgeSpec {
+    pub column: u64
+    pub pairs: Vec<(str, Color)>
+}
+
+pub enum Block {
+    Text { title: str, text: str }
+    Kpis { title: str, items: Vec<Kpi> }
+    Callout { title: str, body: str, tone: Tone }
+    KeyValue { title: str, columns: u8, items: Vec<KeyValueItem> }
+    Table {
+        title: str
+        columns: Vec<str>
+        rows: Vec<Vec<str>>
+        /// One entry per column; `.None` means automatic alignment.
+        align: Vec<Option<Align>>
+        /// Signed columns resolved to indices.
+        signed: Vec<u64>
+        badges: Vec<BadgeSpec>
+    }
+    Image { src: str, caption: str }
+}
+
+pub struct Document {
+    pub title: str
+    pub subtitle: str
+    pub brand: Brand
+    pub page: PageSpec
+    pub footer: FooterSpec
+    pub blocks: Vec<Block>
+}
+
+@derive(Eq, Show)
+pub struct DocError {
+    pub path: str
+    pub message: str
+}
+
+pub const DEFAULT_COLOR: Color = Color { r: 21u8, g: 17u8, b: 14u8 }
+
+pub fn Brand.default() -> Brand {
+    Brand { color: DEFAULT_COLOR, logo: "" }
+}
+
+pub fn PageSpec.default() -> PageSpec {
+    PageSpec { size: PageSize.A4, landscape: false }
+}
+
+pub fn FooterSpec.default() -> FooterSpec {
+    FooterSpec { text: "", audit: "", page_numbers: true }
+}
+
+const ALLOWED_COLORS: str = "red, green, blue, amber, purple, teal, pink, gray, navy, or a hex value like #15110e"
+const ALLOWED_BLOCKS: str = "text, kpis, callout, keyvalue, table, or image"
+
+priv fn display_path(path: str) -> str {
+    if path.is_empty() { return "/" }
+    path.clone()
+}
+
+priv fn pointer_escape(key: str) -> str {
+    key.replace("~", "~0").replace("/", "~1")
+}
+
+priv fn path_key(base: str, key: str) -> str {
+    std.text.join([base.clone(), pointer_escape(key)], "/")
+}
+
+priv fn path_index(base: str, index: u64) -> str {
+    std.text.join([base.clone(), std.text.show(index)], "/")
+}
+
+priv fn error_at(path: str, message: str) -> DocError {
+    DocError { path: display_path(path), message: message.clone() }
+}
+
+priv fn type_name(n: std.json.DocNode) -> str {
+    if n.is_object() { return "object" }
+    if n.is_array() { return "array" }
+    if n.is_str() { return "string" }
+    if n.is_number() { return "number" }
+    if n.is_bool() { return "boolean" }
+    if n.is_null() { return "null" }
+    "unknown"
+}
+
+priv fn expect_object(n: std.json.DocNode, path: str) fails { DocError } {
+    if !n.is_object() {
+        fail error_at(path, "expected object, got ${type_name(n)}")
+    }
+}
+
+priv fn expect_array(n: std.json.DocNode, path: str) fails { DocError } {
+    if !n.is_array() {
+        fail error_at(path, "expected array, got ${type_name(n)}")
+    }
+}
+
+priv fn str_node(node: std.json.DocNode, path: str, non_empty: bool) -> str fails { DocError } {
+    if !node.is_str() {
+        fail error_at(path, "expected string, got ${type_name(node)}")
+    }
+    let s = node.as_str() ?? ""
+    if non_empty && s.is_empty() {
+        fail error_at(path, "must not be empty")
+    }
+    s
+}
+
+priv fn req_str(n: std.json.DocNode, base: str, key: str, non_empty: bool) -> str fails { DocError } {
+    let p = path_key(base, key)
+    match n.get(key) {
+        .Some(node) => str_node(node, p, non_empty)?,
+        .None => fail error_at(p, "missing required field \"$key\""),
+    }
+}
+
+priv fn opt_str(n: std.json.DocNode, base: str, key: str, fallback: str) -> str fails { DocError } {
+    match n.get(key) {
+        .Some(node) => str_node(node, path_key(base, key), false)?,
+        .None => fallback.clone(),
+    }
+}
+
+priv fn opt_bool(n: std.json.DocNode, base: str, key: str, fallback: bool) -> bool fails { DocError } {
+    match n.get(key) {
+        .Some(node) => {
+            if !node.is_bool() {
+                fail error_at(path_key(base, key), "expected boolean, got ${type_name(node)}")
+            }
+            node.as_bool() ?? fallback
+        },
+        .None => fallback,
+    }
+}
+
+priv fn reject_unknown(n: std.json.DocNode, base: str, allowed: [str]) fails { DocError } {
+    let fields = n.fields()
+    while fields.next(n) is .Some(field) {
+        let known = false
+        for name in allowed {
+            if field.key_eq(name) { known = true }
+        }
+        if !known {
+            let key = field.key_str()
+            fail error_at(path_key(base, key), "unknown key \"$key\"")
+        }
+    }
+}
+
+priv fn parse_tone(text: str, path: str) -> Tone fails { DocError } {
+    if text == "neutral" { return Tone.Neutral }
+    if text == "positive" { return Tone.Positive }
+    if text == "negative" { return Tone.Negative }
+    if text == "warning" { return Tone.Warning }
+    fail error_at(path, "invalid tone \"$text\" (expected neutral, positive, negative, or warning)")
+}
+
+priv fn parse_align(text: str, path: str) -> Align fails { DocError } {
+    if text == "left" { return Align.Left }
+    if text == "right" { return Align.Right }
+    fail error_at(path, "invalid align \"$text\" (expected left or right)")
+}
+
+priv fn parse_color(text: str, path: str, what: str) -> Color fails { DocError } {
+    match Color.parse(text) {
+        .Some(c) => c,
+        .None => fail error_at(path, "invalid $what \"$text\" (expected $ALLOWED_COLORS)"),
+    }
+}
+
+priv fn parse_page_size(text: str, path: str) -> PageSize fails { DocError } {
+    if text == "a4" { return PageSize.A4 }
+    if text == "letter" { return PageSize.Letter }
+    fail error_at(path, "invalid page size \"$text\" (expected a4 or letter)")
+}
+
+/// Parses a `columns` integer: JSON number with an integer literal in 1..=3.
+priv fn parse_columns_value(node: std.json.DocNode, path: str) -> u8 fails { DocError } {
+    if !node.is_number() {
+        fail error_at(path, "expected integer between 1 and 3, got ${type_name(node)}")
+    }
+    let raw = std.text.from_utf8_slice(node.raw_bytes()) ?? ""
+    if raw.contains(".") || raw.contains("e") || raw.contains("E") {
+        fail error_at(path, "expected integer between 1 and 3, got $raw")
+    }
+    match node.as_u64() {
+        .None => fail error_at(path, "expected integer between 1 and 3, got $raw"),
+        .Some(v) => {
+            if v < 1 || v > 3 {
+                fail error_at(path, "expected integer between 1 and 3, got $raw")
+            }
+            v.to_u8()
+        },
+    }
+}
+
+priv fn opt_columns(n: std.json.DocNode, base: str, key: str) -> u8 fails { DocError } {
+    match n.get(key) {
+        .Some(node) => parse_columns_value(node, path_key(base, key))?,
+        .None => 2u8,
+    }
+}
+
+priv fn parse_brand(root: std.json.DocNode, base: str) -> Brand fails { DocError } {
+    let bp = path_key(base, "brand")
+    let node = match root.get("brand") {
+        .None => return Brand.default(),
+        .Some(v) => v,
+    }
+    expect_object(node, bp)?
+    reject_unknown(node, bp, ["color", "logo"])?
+    let color_text = opt_str(node, bp, "color", "#15110e")?
+    let color = parse_color(color_text, path_key(bp, "color"), "color")?
+    let logo = opt_str(node, bp, "logo", "")?
+    Brand { color: color, logo: logo }
+}
+
+priv fn parse_page(root: std.json.DocNode, base: str) -> PageSpec fails { DocError } {
+    let pp = path_key(base, "page")
+    let node = match root.get("page") {
+        .None => return PageSpec.default(),
+        .Some(v) => v,
+    }
+    expect_object(node, pp)?
+    reject_unknown(node, pp, ["size", "landscape"])?
+    let size_text = opt_str(node, pp, "size", "a4")?
+    let size = parse_page_size(size_text, path_key(pp, "size"))?
+    let landscape = opt_bool(node, pp, "landscape", false)?
+    PageSpec { size: size, landscape: landscape }
+}
+
+priv fn parse_footer(root: std.json.DocNode, base: str) -> FooterSpec fails { DocError } {
+    let fp = path_key(base, "footer")
+    let node = match root.get("footer") {
+        .None => return FooterSpec.default(),
+        .Some(v) => v,
+    }
+    expect_object(node, fp)?
+    reject_unknown(node, fp, ["text", "audit", "page_numbers"])?
+    let text = opt_str(node, fp, "text", "")?
+    let audit = opt_str(node, fp, "audit", "")?
+    let page_numbers = opt_bool(node, fp, "page_numbers", true)?
+    FooterSpec { text: text, audit: audit, page_numbers: page_numbers }
+}
+
+priv fn block_type(block: std.json.DocNode, bp: str) -> str fails { DocError } {
+    let tp = path_key(bp, "type")
+    let kind = match block.get("type") {
+        .Some(node) => str_node(node, tp, false)?,
+        .None => fail error_at(tp, "missing required field \"type\""),
+    }
+    if kind == "text" || kind == "kpis" || kind == "callout" || kind == "keyvalue" || kind == "table" || kind == "image" {
+        return kind
+    }
+    fail error_at(tp, "unknown block type \"$kind\" (expected $ALLOWED_BLOCKS)")
+}
+
+priv fn parse_kpi_items(block: std.json.DocNode, bp: str) -> Vec<Kpi> fails { DocError } {
+    let ip = path_key(bp, "items")
+    let node = match block.get("items") {
+        .Some(v) => v,
+        .None => fail error_at(ip, "missing required field \"items\""),
+    }
+    expect_array(node, ip)?
+    let count = node.len()
+    if count < 1 || count > 4 {
+        fail error_at(ip, "expected 1 to 4 items, got ${count}")
+    }
+    let out: Vec<Kpi> = Vec.with_capacity(count)
+    let elems = node.elems()
+    let i = 0u64
+    while elems.next(node) is .Some(item) {
+        let p = path_index(ip, i)
+        expect_object(item, p)?
+        reject_unknown(item, p, ["label", "value", "tone"])?
+        let label = req_str(item, p, "label", true)?
+        let value = req_str(item, p, "value", true)?
+        let tone_text = opt_str(item, p, "tone", "neutral")?
+        let tone = parse_tone(tone_text, path_key(p, "tone"))?
+        out.push(Kpi { label: label, value: value, tone: tone })
+        i = i + 1
+    }
+    out
+}
+
+priv fn parse_kv_items(block: std.json.DocNode, bp: str) -> Vec<KeyValueItem> fails { DocError } {
+    let ip = path_key(bp, "items")
+    let node = match block.get("items") {
+        .Some(v) => v,
+        .None => fail error_at(ip, "missing required field \"items\""),
+    }
+    expect_array(node, ip)?
+    let count = node.len()
+    if count == 0 {
+        fail error_at(ip, "items must contain at least 1 item")
+    }
+    let out: Vec<KeyValueItem> = Vec.with_capacity(count)
+    let elems = node.elems()
+    let i = 0u64
+    while elems.next(node) is .Some(item) {
+        let p = path_index(ip, i)
+        expect_object(item, p)?
+        reject_unknown(item, p, ["key", "value"])?
+        let key = req_str(item, p, "key", true)?
+        let value = req_str(item, p, "value", false)?
+        out.push(KeyValueItem { key: key, value: value })
+        i = i + 1
+    }
+    out
+}
+
+priv fn find_column(columns: [str], name: str) -> Option<u64> {
+    for i in 0..columns.len() {
+        if columns[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn parse_table_columns(block: std.json.DocNode, bp: str) -> Vec<str> fails { DocError } {
+    let cp = path_key(bp, "columns")
+    let node = match block.get("columns") {
+        .Some(v) => v,
+        .None => fail error_at(cp, "missing required field \"columns\""),
+    }
+    expect_array(node, cp)?
+    let count = node.len()
+    if count == 0 {
+        fail error_at(cp, "columns must contain at least 1 column")
+    }
+    let out: Vec<str> = Vec.with_capacity(count)
+    let elems = node.elems()
+    let i = 0u64
+    while elems.next(node) is .Some(col) {
+        let p = path_index(cp, i)
+        let name = str_node(col, p, true)?
+        for j in 0..out.len() {
+            if out[j] == name {
+                fail error_at(p, "duplicate column name \"$name\"")
+            }
+        }
+        out.push(name)
+        i = i + 1
+    }
+    out
+}
+
+priv fn parse_table_rows(block: std.json.DocNode, bp: str, columns: [str]) -> Vec<Vec<str>> fails { DocError } {
+    let rp = path_key(bp, "rows")
+    let node = match block.get("rows") {
+        .Some(v) => v,
+        .None => fail error_at(rp, "missing required field \"rows\""),
+    }
+    expect_array(node, rp)?
+    let ncols = columns.len()
+    let out: Vec<Vec<str>> = Vec.with_capacity(node.len())
+    let rows = node.elems()
+    let r = 0u64
+    while rows.next(node) is .Some(row) {
+        let rowp = path_index(rp, r)
+        expect_array(row, rowp)?
+        if row.len() != ncols {
+            fail error_at(rowp, "expected $ncols cells to match columns, got ${row.len()}")
+        }
+        let cells: Vec<str> = Vec.with_capacity(ncols)
+        let els = row.elems()
+        let c = 0u64
+        while els.next(row) is .Some(cell) {
+            let cellp = path_index(rowp, c)
+            let value = str_node(cell, cellp, false)?
+            cells.push(value)
+            c = c + 1
+        }
+        out.push(cells)
+        r = r + 1
+    }
+    out
+}
+
+priv fn parse_align_list(block: std.json.DocNode, bp: str, columns: [str]) -> Vec<Option<Align>> fails { DocError } {
+    let ap = path_key(bp, "align")
+    let ncols = columns.len()
+    let out: Vec<Option<Align>> = Vec.with_capacity(ncols)
+    let node = match block.get("align") {
+        .None => {
+            for _ in 0..ncols { out.push(.None) }
+            return out
+        },
+        .Some(v) => v,
+    }
+    expect_array(node, ap)?
+    if node.len() != ncols {
+        fail error_at(ap, "expected $ncols align entries to match columns, got ${node.len()}")
+    }
+    let elems = node.elems()
+    let i = 0u64
+    while elems.next(node) is .Some(item) {
+        let p = path_index(ap, i)
+        let text = str_node(item, p, false)?
+        let a = parse_align(text, p)?
+        out.push(.Some(a))
+        i = i + 1
+    }
+    out
+}
+
+priv fn parse_signed_columns(block: std.json.DocNode, bp: str, columns: [str]) -> Vec<u64> fails { DocError } {
+    let sp = path_key(bp, "signed")
+    let node = match block.get("signed") {
+        .None => return [],
+        .Some(v) => v,
+    }
+    expect_array(node, sp)?
+    let out: Vec<u64> = Vec.with_capacity(node.len())
+    let elems = node.elems()
+    let i = 0u64
+    while elems.next(node) is .Some(item) {
+        let p = path_index(sp, i)
+        let name = str_node(item, p, false)?
+        let col = match find_column(columns, name) {
+            .Some(idx) => idx,
+            .None => fail error_at(p, "unknown signed column \"$name\""),
+        }
+        for existing in out {
+            if existing == col {
+                fail error_at(p, "duplicate signed column \"$name\"")
+            }
+        }
+        out.push(col)
+        i = i + 1
+    }
+    out
+}
+
+priv fn parse_badge_specs(block: std.json.DocNode, bp: str, columns: [str], signed: [u64]) -> Vec<BadgeSpec> fails { DocError } {
+    let bpath = path_key(bp, "badges")
+    let node = match block.get("badges") {
+        .None => return [],
+        .Some(v) => v,
+    }
+    expect_object(node, bpath)?
+    let out: Vec<BadgeSpec> = []
+    let seen: Vec<u64> = []
+    let fields = node.fields()
+    while fields.next(node) is .Some(field) {
+        let col_name = field.key_str()
+        let col_path = path_key(bpath, col_name)
+        let col = match find_column(columns, col_name) {
+            .Some(idx) => idx,
+            .None => fail error_at(col_path, "unknown badges column \"$col_name\""),
+        }
+        for s in signed {
+            if s == col {
+                fail error_at(col_path, "column \"$col_name\" cannot be both signed and badges")
+            }
+        }
+        for existing in seen {
+            if existing == col {
+                fail error_at(col_path, "duplicate badges column \"$col_name\"")
+            }
+        }
+        let map_node = match node.get(col_name) {
+            .Some(v) => v,
+            .None => fail error_at(col_path, "missing badges map for \"$col_name\""),
+        }
+        expect_object(map_node, col_path)?
+        let pairs: Vec<(str, Color)> = []
+        let entries = map_node.fields()
+        while entries.next(map_node) is .Some(entry) {
+            let value_key = entry.key_str()
+            let vp = path_key(col_path, value_key)
+            if value_key.is_empty() {
+                fail error_at(vp, "badge value key must not be empty")
+            }
+            let color_node = match map_node.get(value_key) {
+                .Some(v) => v,
+                .None => fail error_at(vp, "missing badge color for \"$value_key\""),
+            }
+            let color_text = str_node(color_node, vp, false)?
+            let color = parse_color(color_text, vp, "badge color")?
+            pairs.push((value_key, color))
+        }
+        seen.push(col)
+        out.push(BadgeSpec { column: col, pairs: pairs })
+    }
+    out
+}
+
+priv fn parse_block(block: std.json.DocNode, bp: str) -> Block fails { DocError } {
+    expect_object(block, bp)?
+    let kind = block_type(block, bp)?
+    if kind == "text" {
+        reject_unknown(block, bp, ["type", "title", "text"])?
+        let title = opt_str(block, bp, "title", "")?
+        let text = req_str(block, bp, "text", true)?
+        return Block.Text { title: title, text: text }
+    }
+    if kind == "kpis" {
+        reject_unknown(block, bp, ["type", "title", "items"])?
+        let title = opt_str(block, bp, "title", "")?
+        let items = parse_kpi_items(block, bp)?
+        return Block.Kpis { title: title, items: items }
+    }
+    if kind == "callout" {
+        reject_unknown(block, bp, ["type", "title", "body", "tone"])?
+        let title = opt_str(block, bp, "title", "")?
+        let body = req_str(block, bp, "body", true)?
+        let tone_text = opt_str(block, bp, "tone", "neutral")?
+        let tone = parse_tone(tone_text, path_key(bp, "tone"))?
+        return Block.Callout { title: title, body: body, tone: tone }
+    }
+    if kind == "keyvalue" {
+        reject_unknown(block, bp, ["type", "title", "columns", "items"])?
+        let title = opt_str(block, bp, "title", "")?
+        let columns = opt_columns(block, bp, "columns")?
+        let items = parse_kv_items(block, bp)?
+        return Block.KeyValue { title: title, columns: columns, items: items }
+    }
+    if kind == "table" {
+        reject_unknown(block, bp, ["type", "title", "columns", "rows", "align", "signed", "badges"])?
+        let title = opt_str(block, bp, "title", "")?
+        let columns = parse_table_columns(block, bp)?
+        let rows = parse_table_rows(block, bp, columns)?
+        let align = parse_align_list(block, bp, columns)?
+        let signed = parse_signed_columns(block, bp, columns)?
+        let badges = parse_badge_specs(block, bp, columns, signed)?
+        return Block.Table { title: title, columns: columns, rows: rows, align: align, signed: signed, badges: badges }
+    }
+    reject_unknown(block, bp, ["type", "src", "caption"])?
+    let src = req_str(block, bp, "src", true)?
+    let caption = opt_str(block, bp, "caption", "")?
+    Block.Image { src: src, caption: caption }
+}
+
+priv fn parse_blocks(node: std.json.DocNode, bp: str) -> Vec<Block> fails { DocError } {
+    let out: Vec<Block> = Vec.with_capacity(node.len())
+    let elems = node.elems()
+    let i = 0u64
+    while elems.next(node) is .Some(block) {
+        out.push(parse_block(block, path_index(bp, i))?)
+        i = i + 1
+    }
+    out
+}
+
+/// Parses and strictly validates an Etch v1 JSON document.
+///
+/// No I/O is performed: logo and image paths are validated as strings only,
+/// never opened or resolved.
+pub fn parse_document(input: [u8]) -> Document fails { DocError } {
+    let parsed = try {
+        std.json.Doc.parse_bytes(input)?
+    } catch {
+        std.json.Bad { .. } => fail error_at("", "invalid JSON")
+    }
+    let root = std.json.Doc.root(parsed)
+    if !root.is_object() {
+        fail error_at("", "expected object at document root, got ${type_name(root)}")
+    }
+    reject_unknown(root, "", ["title", "subtitle", "brand", "page", "footer", "blocks"])?
+    let title = req_str(root, "", "title", true)?
+    let subtitle = opt_str(root, "", "subtitle", "")?
+    let brand = parse_brand(root, "")?
+    let page = parse_page(root, "")?
+    let footer = parse_footer(root, "")?
+    let blocks_path = path_key("", "blocks")
+    let blocks_node = match root.get("blocks") {
+        .Some(v) => v,
+        .None => fail error_at(blocks_path, "missing required field \"blocks\""),
+    }
+    expect_array(blocks_node, blocks_path)?
+    let blocks = parse_blocks(blocks_node, blocks_path)?
+    Document { title: title, subtitle: subtitle, brand: brand, page: page, footer: footer, blocks: blocks }
+}
