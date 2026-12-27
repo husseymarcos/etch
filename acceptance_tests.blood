@@ -1,0 +1,552 @@
+namespace etch
+
+// ── Cross-module acceptance tests ───────────────────────────────────────────
+//
+// These exercise the shipped pipeline from committed JSON documents through
+// validation, layout, asset loading, PDF assembly, determinism, and stress
+// inputs. Unit-level details live in the per-module *_tests.blood files.
+
+const ACC_NOT_FOUND: u64 = 0xffff_ffff_ffff_ffff
+
+priv fn acc_find(data: [u8], needle: [u8], from: u64) -> u64 {
+    if needle.len() == 0 { return from }
+    if data.len() < needle.len() || from > data.len() - needle.len() { return ACC_NOT_FOUND }
+    let i = from
+    while i + needle.len() <= data.len() {
+        let ok = true
+        let j = 0u64
+        while j < needle.len() {
+            if data[i + j] != needle[j] { ok = false; break }
+            j = j + 1
+        }
+        if ok { return i }
+        i = i + 1
+    }
+    ACC_NOT_FOUND
+}
+
+priv fn acc_has(data: [u8], needle: str) -> bool {
+    acc_find(data, std.bytes.of_str(needle), 0) != ACC_NOT_FOUND
+}
+
+priv fn acc_starts(data: [u8], prefix: str) -> bool {
+    let p = std.bytes.of_str(prefix)
+    if data.len() < p.len() { return false }
+    let i = 0u64
+    while i < p.len() {
+        if data[i] != p[i] { return false }
+        i = i + 1
+    }
+    true
+}
+
+priv fn acc_ends(data: [u8], suffix: str) -> bool {
+    let s = std.bytes.of_str(suffix)
+    if data.len() < s.len() { return false }
+    let off = data.len() - s.len()
+    let i = 0u64
+    while i < s.len() {
+        if data[off + i] != s[i] { return false }
+        i = i + 1
+    }
+    true
+}
+
+priv fn acc_count(data: [u8], needle: str) -> u64 {
+    let n = std.bytes.of_str(needle)
+    if n.len() == 0 { return 0u64 }
+    let count = 0u64
+    let at = 0u64
+    while true {
+        let found = acc_find(data, n, at)
+        if found == ACC_NOT_FOUND { break }
+        count = count + 1
+        at = found + n.len()
+    }
+    count
+}
+
+/// Structural PDF checks shared by the acceptance tests: 1.4 header, EOF
+/// trailer, Etch producer, page geometry, page object count matching the flow
+/// page count, and image XObjects present exactly when expected.
+priv fn acc_check_pdf(pdf: [u8], pages: u64, box: str, images: u64) {
+    assert pages > 0u64
+    assert acc_starts(pdf, "%PDF-1.4")
+    assert acc_ends(pdf, "%%EOF")
+    assert acc_has(pdf, "/Producer(Etch)")
+    assert acc_has(pdf, "/Type/Catalog")
+    assert acc_has(pdf, "/Type/Pages")
+    assert acc_has(pdf, "/MediaBox[0 0 ${box}]")
+    assert acc_has(pdf, "/Count ${pages}")
+    assert acc_count(pdf, "/Type/Page/") == pages
+    assert acc_has(pdf, "xref\n0 ")
+    assert acc_has(pdf, "startxref\n")
+    assert acc_count(pdf, "/Subtype/Image") == images
+    if images == 0u64 {
+        assert !acc_has(pdf, "/XObject")
+    } else {
+        assert acc_has(pdf, "/XObject<<")
+        assert acc_has(pdf, "/Type/XObject/Subtype/Image")
+    }
+}
+
+/// Flows the document separately to get the page count and lost count, then
+/// renders it through the public pipeline and checks they agree.
+priv fn acc_render_with_flow(doc: Document, base: str) -> (Rendered, u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let assets = load_assets(doc, base)?
+    let (flow_pages, flow_lost) = {
+        let (flow_pages_vec, count, lost) = flow_document(doc, mut assets)?
+        assert flow_pages_vec.len() == count
+        (count, lost)
+    }
+    let rendered = render(doc, assets)?
+    assert rendered.pages == flow_pages
+    assert rendered.lost == flow_lost
+    (rendered, flow_pages)
+}
+
+/// Runs the flow engine with empty assets and returns its layout error.
+priv fn acc_flow_error(doc: Document) -> Error {
+    let assets = Assets { pictures: [], logo: .None, image_slots: [] }
+    try {
+        let _ = flow_document(doc, mut assets)?
+        Error.InvalidLayout
+    } catch {
+        Error.BadImage { path } => Error.BadImage { path: path },
+        Error.TooManyColumns => Error.TooManyColumns,
+        Error.BlockTooLarge { index } => Error.BlockTooLarge { index: index },
+        Error.Io { path } => Error.Io { path: path },
+        Error.InvalidPlan { index } => Error.InvalidPlan { index: index },
+        Error.InvalidLayout => Error.InvalidLayout,
+    }
+}
+
+/// True when parsing the input fails cleanly with a non-empty pointer + message.
+priv fn acc_rejects(input: [u8]) -> bool {
+    try {
+        let _ = parse_document(input)?
+        false
+    } catch {
+        DocError { path, message } => {
+            assert path.len() > 0u64
+            assert message.len() > 0u64
+            true
+        },
+    }
+}
+
+priv fn acc_rejects_str(input: str) -> bool {
+    acc_rejects(std.bytes.of_str(input).view_of())
+}
+
+priv fn acc_push_quoted(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte(34u8)
+    b.push_str(s)
+    b.push_byte(34u8)
+}
+
+priv fn acc_push_uint3(mut b: std.bytes.Bytes, v: u64) {
+    b.push_byte(48u8 + ((v / 100u64) % 10u64).to_u8())
+    b.push_byte(48u8 + ((v / 10u64) % 10u64).to_u8())
+    b.push_byte(48u8 + (v % 10u64).to_u8())
+}
+
+/// One row of the 5,000-row acceptance table: date, merchant, plan, signed
+/// commission figure, signed percentage change, badge status.
+priv fn acc_push_stress_row(mut b: std.bytes.Bytes, i: u64, names: [str]) {
+    b.push_byte(91u8) // [
+    // Date
+    b.push_byte(34u8)
+    b.push_str("2026-03-")
+    let day = 1u64 + (i % 28u64)
+    if day < 10u64 { b.push_byte(48u8) }
+    b.push_u64(day)
+    b.push_byte(34u8)
+    b.push_byte(44u8)
+    // Merchant
+    acc_push_quoted(mut b, names[i % 7u64])
+    b.push_byte(44u8)
+    // Plan
+    let plan = if i % 3u64 == 0u64 { "Starter" } else if i % 3u64 == 1u64 { "Growth" } else { "Scale" }
+    acc_push_quoted(mut b, plan)
+    b.push_byte(44u8)
+    // Commission
+    let amt = (i * 137u64) % 9000u64 + 100u64
+    let sign = if i % 3u64 == 0u64 { "+" } else if i % 3u64 == 1u64 { "-" } else { "" }
+    b.push_byte(34u8)
+    b.push_str(sign)
+    b.push_str("$ ")
+    if amt >= 1000u64 {
+        b.push_u64(amt / 1000u64)
+        b.push_byte(44u8)
+        acc_push_uint3(mut b, amt % 1000u64)
+    } else {
+        b.push_u64(amt)
+    }
+    b.push_byte(34u8)
+    b.push_byte(44u8)
+    // Change
+    let change = (i * 7u64) % 30u64
+    b.push_byte(34u8)
+    if i % 2u64 == 0u64 { b.push_byte(43u8) } else { b.push_byte(45u8) }
+    b.push_u64(change / 10u64)
+    b.push_byte(46u8)
+    b.push_u64(change % 10u64)
+    b.push_byte(37u8)
+    b.push_byte(34u8)
+    b.push_byte(44u8)
+    // Status
+    if i % 3u64 == 0u64 {
+        acc_push_quoted(mut b, "Paid")
+    } else if i % 3u64 == 1u64 {
+        acc_push_quoted(mut b, "Pending")
+    } else {
+        acc_push_quoted(mut b, "Review")
+    }
+    b.push_byte(93u8) // ]
+}
+
+// ── Committed examples ──────────────────────────────────────────────────────
+
+test "acceptance: committed examples parse, flow, and render valid PDFs" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        // Proposal: A4 portrait, logo only, one page.
+        let proposal_path = "examples/proposal.json"
+        let proposal_bytes = std.sys.Fs.read(proposal_path)?
+        let proposal = parse_document(proposal_bytes.view_of())?
+        assert proposal.title == "Savings Proposal"
+        assert proposal.subtitle == "Prepared for Comercio Sur · March 2026"
+        assert proposal.page.size == PageSize.A4
+        assert !proposal.page.landscape
+        assert proposal.blocks.len() == 6u64
+        let proposal_base = input_dir(proposal_path)
+        assert proposal_base == "examples"
+        let (proposal_pdf, proposal_pages) = acc_render_with_flow(proposal, proposal_base)?
+        assert proposal_pages == 1u64
+        assert proposal_pdf.pages == 1u64
+        assert proposal_pdf.lost == 0u64
+        acc_check_pdf(proposal_pdf.pdf, 1u64, "595 842 ", 1u64)
+        assert acc_has(proposal_pdf.pdf, "/Title<FEFF0053006100760069006E00670073002000500072006F0070006F00730061006C>")
+        let proposal_again_assets = load_assets(proposal, proposal_base)?
+        let proposal_again = render(proposal, proposal_again_assets)?
+        assert same(proposal_pdf.pdf, proposal_again.pdf)
+
+        // Statement: A4 portrait, logo only, multi-page table.
+        let statement_path = "examples/statement.json"
+        let statement_bytes = std.sys.Fs.read(statement_path)?
+        let statement = parse_document(statement_bytes.view_of())?
+        assert statement.title == "Commission Statement"
+        assert statement.footer.text == "PayPos · Partner commissions"
+        assert statement.blocks.len() == 3u64
+        let statement_base = input_dir(statement_path)
+        assert statement_base == "examples"
+        let (statement_pdf, statement_pages) = acc_render_with_flow(statement, statement_base)?
+        assert statement_pages == 3u64
+        assert statement_pdf.pages == 3u64
+        assert statement_pdf.lost == 0u64
+        acc_check_pdf(statement_pdf.pdf, 3u64, "595 842 ", 1u64)
+        assert acc_has(statement_pdf.pdf, "/Title<FEFF0043006F006D006D0069007300730069006F006E002000530074006100740065006D0065006E0074>")
+
+        // Quote: A4 landscape, logo + one chart image, two pages.
+        let quote_path = "examples/quote.json"
+        let quote_bytes = std.sys.Fs.read(quote_path)?
+        let quote = parse_document(quote_bytes.view_of())?
+        assert quote.title == "Catalog Quote"
+        assert quote.page.size == PageSize.A4
+        assert quote.page.landscape
+        assert quote.blocks.len() == 4u64
+        let quote_base = input_dir(quote_path)
+        assert quote_base == "examples"
+        let (quote_pdf, quote_pages) = acc_render_with_flow(quote, quote_base)?
+        assert quote_pages == 2u64
+        assert quote_pdf.pages == 2u64
+        assert quote_pdf.lost == 0u64
+        acc_check_pdf(quote_pdf.pdf, 2u64, "842 595 ", 2u64)
+        assert acc_has(quote_pdf.pdf, "/Title<FEFF0043006100740061006C006F0067002000510075006F00740065>")
+    }
+}
+
+// ── PDF validity, geometry, title, and optional images ──────────────────────
+
+test "acceptance: PDF geometry, UTF-16 title, and optional images follow inputs" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let a4 = parse_document(std.bytes.of_str(r##"{"title":"A4","blocks":[]}"##))?
+        let (a4_pdf, a4_pages) = acc_render_with_flow(a4, "")?
+        assert a4_pages == 1u64
+        acc_check_pdf(a4_pdf.pdf, 1u64, "595 842 ", 0u64)
+        assert acc_has(a4_pdf.pdf, "/Title<FEFF00410034>")
+
+        let letter = parse_document(std.bytes.of_str(r##"{"title":"A€😀","page":{"size":"letter"},"blocks":[]}"##))?
+        let (letter_pdf, letter_pages) = acc_render_with_flow(letter, "")?
+        assert letter_pages == 1u64
+        acc_check_pdf(letter_pdf.pdf, 1u64, "612 792 ", 0u64)
+        assert acc_has(letter_pdf.pdf, "/Title<FEFF004120ACD83DDE00>")
+
+        let landscape = parse_document(std.bytes.of_str(r##"{"title":"Landscape","page":{"landscape":true},"blocks":[]}"##))?
+        let (landscape_pdf, landscape_pages) = acc_render_with_flow(landscape, "")?
+        assert landscape_pages == 1u64
+        acc_check_pdf(landscape_pdf.pdf, 1u64, "842 595 ", 0u64)
+
+        let letter_landscape = parse_document(std.bytes.of_str(r##"{"title":"Letter Landscape","page":{"size":"letter","landscape":true},"blocks":[]}"##))?
+        let (ll_pdf, ll_pages) = acc_render_with_flow(letter_landscape, "")?
+        assert ll_pages == 1u64
+        acc_check_pdf(ll_pdf.pdf, 1u64, "792 612 ", 0u64)
+
+        // Logo + two image blocks pointing at the same file dedupe to two
+        // pictures: one for the logo and one shared chart picture.
+        let png = image.png_encode(image.Image { w: 20u32, h: 2u32, pixels: [255u8 for _ in 0..160] })?
+        std.sys.Fs.make_dir_all("brand")?
+        std.sys.Fs.make_dir_all("assets")?
+        std.sys.Fs.write("brand/logo.png", png.clone())?
+        std.sys.Fs.write("assets/chart.png", png)?
+        let images_json = r##"{"title":"Images","brand":{"logo":"brand/logo.png"},"blocks":[{"type":"image","src":"assets/chart.png","caption":"One"},{"type":"image","src":"assets/chart.png","caption":"Two"}]}"##
+        let images_doc = parse_document(std.bytes.of_str(images_json))?
+        let images_assets = load_assets(images_doc, "")?
+        assert images_assets.logo == .Some(0u64)
+        assert images_assets.pictures.len() == 2u64
+        assert images_assets.image_slots[0] == .Some(1u64)
+        assert images_assets.image_slots[1] == .Some(1u64)
+        let (images_pdf, images_pages) = acc_render_with_flow(images_doc, "")?
+        assert images_pages == 1u64
+        acc_check_pdf(images_pdf.pdf, 1u64, "595 842 ", 2u64)
+        assert acc_has(images_pdf.pdf, "/Title<FEFF0049006D0061006700650073>")
+    }
+}
+
+// ── Determinism and multi-batch rendering ───────────────────────────────────
+
+priv fn acc_many_pages_json() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"title\":\"Many Pages\",\"brand\":{\"color\":\"teal\"},\"footer\":{\"text\":\"Determinism\",\"audit\":\"Batch check\",\"page_numbers\":true},\"blocks\":[{\"type\":\"text\",\"title\":\"Long text\",\"text\":\"")
+    for i in 0u64..2500u64 {
+        if i > 0u64 { b.push_str("\\n") }
+        b.push_str("Line $i: deterministic content for the multi-page batch rendering acceptance test.")
+    }
+    b.push_str("\"}]}")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "acceptance: repeated and multi-batch renders are byte-identical" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let json = acc_many_pages_json()
+        let doc = parse_document(json.view_of())?
+
+        let assets1 = load_assets(doc, "")?
+        let first = render(doc, assets1)?
+        let assets2 = load_assets(doc, "")?
+        let second = render(doc, assets2)?
+        assert first.pages >= 40u64
+        assert first.pages == second.pages
+        assert first.lost == 0u64
+        assert same(first.pdf, second.pdf)
+        acc_check_pdf(first.pdf, first.pages, "595 842 ", 0u64)
+
+        // The same document rendered with the OS thread pool uses different
+        // worker counts and batch boundaries; the PDF bytes must not change.
+        let pool_pdf = provide { std.tasks.PoolTasks } {
+            let assets = load_assets(doc, "")?
+            render(doc, assets)?
+        }
+        assert same(first.pdf, pool_pdf.pdf)
+        assert pool_pdf.pages == first.pages
+        assert pool_pdf.lost == 0u64
+    }
+}
+
+// ── Stress and robustness ───────────────────────────────────────────────────
+
+priv fn acc_stress_json() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"title\":\"Stress Statement\",\"subtitle\":\"5,000-row table\",\"brand\":{\"color\":\"#0e7490\",\"logo\":\"brand/logo.png\"},\"page\":{\"size\":\"a4\",\"landscape\":false},\"footer\":{\"text\":\"Stress - Confidential\",\"audit\":\"Generated for acceptance stress test\",\"page_numbers\":true},\"blocks\":[")
+    b.push_str("{\"type\":\"text\",\"title\":\"Intro\",\"text\":\"Stress test intro paragraph.\\n\\nSecond paragraph.\"},")
+    b.push_str("{\"type\":\"kpis\",\"title\":\"Totals\",\"items\":[{\"label\":\"Rows\",\"value\":\"5,000\"},{\"label\":\"Status\",\"value\":\"+12.5%\",\"tone\":\"positive\"}]},")
+    b.push_str("{\"type\":\"callout\",\"title\":\"Note\",\"body\":\"Mixed block acceptance stress document.\",\"tone\":\"warning\"},")
+    b.push_str("{\"type\":\"keyvalue\",\"title\":\"Details\",\"columns\":2,\"items\":[{\"key\":\"Partner\",\"value\":\"Luciano Ferreyra\"},{\"key\":\"Period\",\"value\":\"March 2026\"}]},")
+    b.push_str("{\"type\":\"image\",\"src\":\"assets/chart.png\",\"caption\":\"Chart caption\"},")
+    b.push_str("{\"type\":\"table\",\"title\":\"Commission detail\",\"columns\":[\"Date\",\"Merchant\",\"Plan\",\"Commission\",\"Change\",\"Status\"],\"rows\":[")
+    let names = ["Harbor & Pine Coffee", "Bluebird Hardware", "Old Mill Bakery", "Lantern Books", "Quayside Fish Market", "Atlas Bike Repair", "Kite Studio"]
+    for i in 0u64..5000u64 {
+        if i > 0u64 { b.push_byte(44u8) }
+        acc_push_stress_row(mut b, i, names)
+    }
+    b.push_str("],\"align\":[\"left\",\"left\",\"left\",\"right\",\"right\",\"left\"],\"signed\":[\"Commission\",\"Change\"],\"badges\":{\"Status\":{\"Paid\":\"green\",\"Pending\":\"amber\",\"Review\":\"red\"}}}]}")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "acceptance: stress - 5,000-row table with signed, badge, and mixed blocks" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let png = image.png_encode(image.Image { w: 20u32, h: 2u32, pixels: [255u8 for _ in 0..160] })?
+        std.sys.Fs.make_dir_all("brand")?
+        std.sys.Fs.make_dir_all("assets")?
+        std.sys.Fs.write("brand/logo.png", png.clone())?
+        std.sys.Fs.write("assets/chart.png", png)?
+
+        let json = acc_stress_json()
+        let doc = parse_document(json.view_of())?
+        assert doc.blocks.len() == 6u64
+        match doc.blocks[5] {
+            .Table { rows, .. } => assert rows.len() == 5000u64,
+            _ => assert false,
+        }
+        let assets = load_assets(doc, "")?
+        assert assets.logo == .Some(0u64)
+        assert assets.pictures.len() == 2u64
+        assert assets.image_slots[4] == .Some(1u64)
+
+        let (rendered, pages) = acc_render_with_flow(doc, "")?
+        // 5,000 single-line rows paginate over 139 continuation-sized table
+        // fragments plus the first page of mixed blocks.
+        assert pages == 140u64
+        assert rendered.pages == 140u64
+        assert rendered.lost == 0u64
+        acc_check_pdf(rendered.pdf, 140u64, "595 842 ", 2u64)
+        assert acc_has(rendered.pdf, "/Title<FEFF005300740072006500730073002000530074006100740065006D0065006E0074>")
+    }
+}
+
+priv fn acc_large_json() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"title\":\"Large Text and Key-Value\",\"brand\":{\"color\":\"navy\"},\"page\":{\"size\":\"letter\"},\"footer\":{\"text\":\"Large doc\",\"audit\":\"Ref\",\"page_numbers\":true},\"blocks\":[")
+    b.push_str("{\"type\":\"text\",\"title\":\"Long text\",\"text\":\"")
+    for i in 0u64..600u64 {
+        if i > 0u64 { b.push_str("\\n") }
+        b.push_str("Paragraph line $i: the quick brown fox jumps over the lazy dog while the layout engine wraps this sentence across the page width and splits lines between pages cleanly.")
+    }
+    b.push_str("\"},{\"type\":\"keyvalue\",\"title\":\"Many rows\",\"columns\":3,\"items\":[")
+    for i in 0u64..120u64 {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_str("{\"key\":\"Key $i\",\"value\":\"Value $i uses a longer description that wraps across a column on the letter page when needed to exercise row pagination.\"}")
+    }
+    b.push_str("]}]}")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "acceptance: stress - large text and key-value document paginates cleanly" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let json = acc_large_json()
+        let doc = parse_document(json.view_of())?
+        assert doc.blocks.len() == 2u64
+        match doc.blocks[1] {
+            .KeyValue { items, .. } => assert items.len() == 120u64,
+            _ => assert false,
+        }
+        let (rendered, pages) = acc_render_with_flow(doc, "")?
+        assert pages >= 10u64
+        assert rendered.lost == 0u64
+        acc_check_pdf(rendered.pdf, pages, "612 792 ", 0u64)
+        assert acc_has(rendered.pdf, "/Title<FEFF004C00610072006700650020005400650078007400200061006E00640020004B00650079002D00560061006C00750065>")
+    }
+}
+
+test "acceptance: malformed and malicious schema inputs fail cleanly" {
+    let malformed: [str] = [
+        "",
+        "{",
+        "[",
+        "null",
+        "true",
+        "42",
+        "\"hello\"",
+        "{\"title\":\"T\",\"blocks\":[]} trailing",
+        "{\"title\":\"T\",\"blocks\":[}",
+        "{\"title\":\"T\",\"blocks\":[{\"type\":\"text\",\"text\":\"x\"}]} extra",
+    ]
+    for input in malformed {
+        assert acc_rejects_str(input)
+    }
+
+    // Invalid UTF-8 and deeply nested arrays are rejected without a panic.
+    let invalid = std.bytes.Bytes.new()
+    invalid.push_byte(123u8)
+    invalid.push_byte(34u8)
+    invalid.push_byte(255u8)
+    invalid.push_byte(34u8)
+    invalid.push_byte(125u8)
+    assert acc_rejects(invalid.view_of())
+
+    let deep = std.bytes.Bytes.new()
+    deep.push_str("{\"title\":\"T\",\"blocks\":")
+    for _ in 0u64..2000u64 { deep.push_byte(91u8) }
+    for _ in 0u64..2000u64 { deep.push_byte(93u8) }
+    deep.push_byte(125u8)
+    assert acc_rejects(deep.view_of())
+
+    let schema: [str] = [
+        r##"{"blocks":[]}"##,
+        r##"{"title":"","blocks":[]}"##,
+        r##"{"title":7,"blocks":[]}"##,
+        r##"{"title":null,"blocks":[]}"##,
+        r##"{"title":"T"}"##,
+        r##"{"title":"T","blocks":{}}"##,
+        r##"{"title":"T","blocks":[null]}"##,
+        r##"{"title":"T","blocks":[1]}"##,
+        r##"{"title":"T","blocks":[[]]}"##,
+        r##"{"title":"T","blocks":[],"extra":true}"##,
+        r##"{"title":"T","blocks":[],"a/b~c":true}"##,
+        r##"{"title":"T","brand":{"color":"chartreuse"},"blocks":[]}"##,
+        r##"{"title":"T","brand":{"color":"#12345"},"blocks":[]}"##,
+        r##"{"title":"T","brand":{"color":"#gggggg"},"blocks":[]}"##,
+        r##"{"title":"T","brand":{"logo":7},"blocks":[]}"##,
+        r##"{"title":"T","page":{"size":"a3"},"blocks":[]}"##,
+        r##"{"title":"T","page":{"landscape":"true"},"blocks":[]}"##,
+        r##"{"title":"T","footer":{"page_numbers":"yes"},"blocks":[]}"##,
+        r##"{"title":"T","blocks":[{"type":"chart"}]}"##,
+        r##"{"title":"T","blocks":[{}]}"##,
+        r##"{"title":"T","blocks":[{"type":"text"}]}"##,
+        r##"{"title":"T","blocks":[{"type":"text","text":""}]}"##,
+        r##"{"title":"T","blocks":[{"type":"text","text":5}]}"##,
+        r##"{"title":"T","blocks":[{"type":"text","text":"ok","x/y~z":1}]}"##,
+        r##"{"title":"T","blocks":[{"type":"kpis","items":[]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"kpis","items":[{"label":"L","value":"V","tone":"great"}]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"kpis","items":[{"label":"","value":"V"}]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"callout","body":""}]}"##,
+        r##"{"title":"T","blocks":[{"type":"callout","body":"B","tone":"loud"}]}"##,
+        r##"{"title":"T","blocks":[{"type":"keyvalue","items":[]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"keyvalue","columns":0,"items":[{"key":"k","value":"v"}]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"keyvalue","columns":4,"items":[{"key":"k","value":"v"}]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"keyvalue","columns":2.5,"items":[{"key":"k","value":"v"}]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"keyvalue","columns":"2","items":[{"key":"k","value":"v"}]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"keyvalue","columns":999999999999999999999999999999,"items":[{"key":"k","value":"v"}]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"table","columns":[],"rows":[]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"table","columns":["A","B","A"],"rows":[]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"table","columns":["A","B"],"rows":[["1","2"],["3"]]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"table","columns":["A"],"rows":[[2]]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"table","columns":["A","B"],"rows":[],"align":["left"]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"table","columns":["A"],"rows":[],"signed":["Nope"]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"table","columns":["A"],"rows":[],"signed":["A","A"]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"table","columns":["Diff","Status"],"rows":[],"signed":["Diff"],"badges":{"Diff":{"x":"green"}}}]}"##,
+        r##"{"title":"T","blocks":[{"type":"table","columns":["S"],"rows":[],"badges":{"S":{"":"green"}}}]}"##,
+        r##"{"title":"T","blocks":[{"type":"table","columns":["S"],"rows":[],"badges":{"S":{"x":"chartreuse"}}}]}"##,
+        r##"{"title":"T","blocks":[{"type":"image"}]}"##,
+        r##"{"title":"T","blocks":[{"type":"image","src":""}]}"##,
+        r##"{"title":"T","blocks":[{"type":"image","src":5}]}"##,
+        r##"{"title":"T","blocks":[{"type":"image","src":"a.png","caption":5}]}"##,
+    ]
+    for input in schema {
+        assert acc_rejects_str(input)
+    }
+}
+
+test "acceptance: wide table triggers TooManyColumns and giant callout triggers BlockTooLarge" {
+    let wide = std.bytes.Bytes.new()
+    wide.push_str("{\"title\":\"Wide Table\",\"blocks\":[{\"type\":\"table\",\"columns\":[")
+    for i in 0u64..30u64 {
+        if i > 0u64 { wide.push_byte(44u8) }
+        wide.push_byte(34u8)
+        wide.push_str("Column $i")
+        wide.push_byte(34u8)
+    }
+    wide.push_str("],\"rows\":[]}]}")
+    let wide_doc = parse_document(wide.view_of())?
+    assert acc_flow_error(wide_doc) == Error.TooManyColumns
+
+    let tall = std.bytes.Bytes.new()
+    tall.push_str("{\"title\":\"Tall Callout\",\"blocks\":[{\"type\":\"text\",\"text\":\"Intro\"},{\"type\":\"callout\",\"title\":\"Big\",\"body\":\"")
+    for i in 0u64..200u64 {
+        if i > 0u64 { tall.push_byte(32u8) }
+        tall.push_str("This is a very long callout line that repeats enough content to make the block taller than a page.")
+    }
+    tall.push_str("\"}]}")
+    let tall_doc = parse_document(tall.view_of())?
+    assert acc_flow_error(tall_doc) == Error.BlockTooLarge { index: 1u64 }
+}
