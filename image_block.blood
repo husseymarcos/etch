@@ -1,21 +1,116 @@
 namespace etch
 
-// STUB MODULE — owned by issue #7 (06 · Image block).
-// Replace this stub with the full image planner (`plan_image`) and tests in
-// `image_tests.blood`. The signature below is the shared dispatch contract
-// documented in `blocks.blood`:
-//
-//   plan_image(index: u64, doc: Document, ctx: LayoutCtx,
-//              space: BlockSpace, assets: Assets) -> BlockPlan fails { Error }
-//
-// Use `assets.image_slots[index]` for the picture index and
-// `assets.pictures[pidx]` for the stored pixel dimensions; `ctx.fresh` is the
-// continuation content height (image box max height = 45% of it).
+/// Gap between the bottom of the image and the top of its caption.
+const IMAGE_CAPTION_GAP: i64 = 600
+
+/// Total height of an image piece: the fitted image height plus the caption
+/// gap and wrapped caption lines when the caption is non-empty.
+priv fn image_total_height(caption: str, ctx: LayoutCtx, img_h: i64) -> i64 {
+    if caption.is_empty() { return img_h }
+    let printed = ctx.print(caption)
+    let spans: Vec<Span> = []
+    SMALL.wrap(printed, SMALL.em(ctx.content_w), 0, ALL_LINES, mut spans)
+    img_h + IMAGE_CAPTION_GAP + spans.len().to_i64() * SMALL_LEADING
+}
+
+/// Builds the piece for an image whose box and total height are already
+/// fitted. Emits the image op at the top and, when the caption is non-empty,
+/// wrapped `SMALL` (8pt leading 11pt) centered `GRAY` lines 6pt below it. The
+/// block is atomic, so there is always exactly one piece.
+priv fn build_image_plan(
+    caption: str,
+    ctx: LayoutCtx,
+    pidx: u64,
+    img_x: i64,
+    img_w: i64,
+    img_h: i64,
+    height: i64,
+    new_page: bool,
+) -> BlockPlan {
+    let ops: Vec<Op> = []
+    ops.push(Op.Image { x: img_x, y: 0, w: img_w, h: img_h, picture: pidx })
+    if !caption.is_empty() {
+        let printed = ctx.print(caption)
+        let spans: Vec<Span> = []
+        SMALL.wrap(printed, SMALL.em(ctx.content_w), 0, ALL_LINES, mut spans)
+        let y = img_h + IMAGE_CAPTION_GAP
+        for span in spans {
+            let line = printed.line(span)
+            if span.a < span.b {
+                let lw = SMALL.measure(line)
+                ops.push(Op.Text {
+                    x: (ctx.content_w - lw) / 2,
+                    y: y,
+                    text: line,
+                    style: SMALL,
+                    color: GRAY,
+                })
+            }
+            y = y + SMALL_LEADING
+        }
+    }
+    let pieces: Vec<BlockPiece> = std.Vec.filled<BlockPiece>(1u64, BlockPiece { height: 0i64, ops: [] })
+    pieces[0] = BlockPiece { height: height, ops: move ops }
+    BlockPlan { new_page: new_page, pieces: move pieces }
+}
+
+/// Plans an image block. The picture is scaled to fit inside the content width
+/// by `image_max_height(ctx.fresh)` (45% of a fresh continuation content
+/// height), preserving its aspect ratio, and centered horizontally. A
+/// non-empty caption wraps across the content width in `SMALL` (8pt) `GRAY`,
+/// centered 6pt below the picture. The block is atomic: it stays on the
+/// current page when it fits `space.current`, otherwise `new_page` is true
+/// and it must fit `space.fresh`, else `BlockTooLarge`.
+///
+/// The picture index comes from `assets.image_slots[index]`; its stored pixel
+/// dimensions come from `assets.pictures[pidx]`. A `.None` slot for an image
+/// block (or an out-of-range picture index, or a zero-sized picture) fails
+/// `Error.BadImage { path: src }`. Hand-built `Assets` that leave
+/// `image_slots` shorter than `doc.blocks` (layout-only test fixtures) skip
+/// the block rather than reading out of bounds.
 pub fn plan_image(index: u64, doc: Document, ctx: LayoutCtx, space: BlockSpace, assets: Assets) -> BlockPlan fails { Error } {
-    let _ = index
-    let _ = doc
-    let _ = ctx
-    let _ = space
-    let _ = assets
-    BlockPlan { new_page: false, pieces: [] }
+    if index >= doc.blocks.len() { fail Error.InvalidPlan { index: index } }
+    let caption: view str = match doc.blocks[index] {
+        .Image { caption, .. } => caption,
+        _ => fail Error.InvalidPlan { index: index },
+    }
+    let src = match doc.blocks[index] {
+        .Image { src, .. } => src.clone(),
+        _ => fail Error.InvalidPlan { index: index },
+    }
+    if index >= assets.image_slots.len() {
+        let pieces: Vec<BlockPiece> = []
+        BlockPlan { new_page: false, pieces: move pieces }
+    } else {
+        let pidx = match assets.image_slots[index] {
+            .Some(idx) => idx,
+            .None => fail Error.BadImage { path: src },
+        }
+        if pidx >= assets.pictures.len() { fail Error.BadImage { path: src } }
+        let pic = assets.pictures[pidx]
+        let pw = pic.w.to_i64()
+        let ph = pic.h.to_i64()
+        if pw <= 0 || ph <= 0 { fail Error.BadImage { path: src } }
+
+        let max_h = image_max_height(ctx.fresh)
+        let img_w = ctx.content_w
+        let img_h = max_h
+        if pw * max_h <= ph * ctx.content_w {
+            img_h = max_h
+            img_w = max_h * pw / ph
+        } else {
+            img_w = ctx.content_w
+            img_h = ctx.content_w * ph / pw
+        }
+        if img_w < 1 { img_w = 1 }
+        if img_h < 1 { img_h = 1 }
+        let img_x = (ctx.content_w - img_w) / 2
+
+        let height = image_total_height(caption, ctx, img_h)
+        let new_page = height > space.current
+        if new_page && height > space.fresh {
+            fail Error.BlockTooLarge { index: index }
+        }
+        build_image_plan(caption, ctx, pidx, img_x, img_w, img_h, height, new_page)
+    }
 }
