@@ -1,0 +1,556 @@
+namespace etch
+
+priv fn cli_write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn cli_png() -> Vec<u8> fails { image.Error } {
+    image.png_encode(image.Image { w: 2u32, h: 2u32, pixels: [255u8 for _ in 0..16] })?
+}
+
+priv fn cli_bytes_starts(data: [u8], prefix: str) -> bool {
+    let p = std.bytes.of_str(prefix)
+    if data.len() < p.len() { return false }
+    let i = 0u64
+    while i < p.len() {
+        if data[i] != p[i] { return false }
+        i = i + 1
+    }
+    true
+}
+
+priv fn cli_bytes_ends(data: [u8], suffix: str) -> bool {
+    let p = std.bytes.of_str(suffix)
+    if data.len() < p.len() { return false }
+    let off = data.len() - p.len()
+    let i = 0u64
+    while i < p.len() {
+        if data[off + i] != p[i] { return false }
+        i = i + 1
+    }
+    true
+}
+
+priv fn cli_bytes_has(data: [u8], needle: str) -> bool {
+    let n = std.bytes.of_str(needle)
+    if n.len() == 0 { return true }
+    if data.len() < n.len() { return false }
+    let i = 0u64
+    while i + n.len() <= data.len() {
+        let ok = true
+        let j = 0u64
+        while j < n.len() {
+            if data[i + j] != n[j] { ok = false; break }
+            j = j + 1
+        }
+        if ok { return true }
+        i = i + 1
+    }
+    false
+}
+
+priv fn cli_assert_pdf(data: [u8]) {
+    assert cli_bytes_starts(data, "%PDF-1.4")
+    assert cli_bytes_ends(data, "%%EOF")
+    assert cli_bytes_has(data, "/Producer(Etch)")
+}
+
+priv fn cli_blank_options() -> CliOptions {
+    CliOptions {
+        input: "",
+        output: "",
+        output_given: false,
+        logo: .None,
+        color: .None,
+        size: .None,
+        landscape: false,
+        validate: false,
+    }
+}
+
+priv fn cli_options(args: [str]) -> CliOptions {
+    match parse_args(args) {
+        .Run { options } => options,
+        _ => cli_blank_options(),
+    }
+}
+
+priv fn cli_reset() needs { std.sys.Stdio.CaptureControl } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+}
+
+priv fn cli_expect_exit(
+    args: [str],
+    want_code: u8,
+    want_stdout: str,
+    want_stderr: str,
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.tasks.Tasks } fails { std.Malformed } {
+    cli_reset()
+    let code = run_cli(args)
+    assert code == want_code
+    assert std.sys.Stdio.Capture.stdout_text()? == want_stdout
+    assert std.sys.Stdio.Capture.stderr_text()? == want_stderr
+}
+
+// ── Argument parsing and pure helpers ───────────────────────────────────────
+
+test "cli parse: defaults, any option order, and last-wins repeats" {
+    match parse_args(["doc.json"]) {
+        .Run { options } => {
+            assert options.input == "doc.json"
+            assert options.output == ""
+            assert !options.output_given
+            assert options.logo == .None
+            assert options.color == .None
+            assert options.size == .None
+            assert !options.landscape
+            assert !options.validate
+            assert resolve_output(options) == "doc.pdf"
+        },
+        _ => assert false,
+    }
+
+    let many = [
+        "--color", "red", "-o", "first.pdf", "--landscape", "doc.json", "--size", "letter",
+        "--logo", "a.png", "--color", "#1e3a8a", "--logo", "b.png", "-o", "-",
+        "--size", "a4", "--validate",
+    ]
+    match parse_args(many) {
+        .Run { options } => {
+            assert options.input == "doc.json"
+            assert options.output == "-"
+            assert options.output_given
+            assert options.logo == .Some("b.png")
+            assert options.color == .Some(Color { r: 30u8, g: 58u8, b: 138u8 })
+            assert options.size == .Some(PageSize.A4)
+            assert options.landscape
+            assert options.validate
+            assert resolve_output(options) == "-"
+        },
+        _ => assert false,
+    }
+
+    match parse_args(["-o", "out.pdf", "--landscape", "-"]) {
+        .Run { options } => {
+            assert options.input == "-"
+            assert options.output == "out.pdf"
+            assert options.output_given
+            assert options.landscape
+            assert resolve_output(options) == "out.pdf"
+        },
+        _ => assert false,
+    }
+}
+
+test "cli parse: help, usage errors, and invalid option values" {
+    match parse_args(["--help"]) {
+        .Help => (),
+        _ => assert false,
+    }
+    match parse_args(["-h", "doc.json"]) {
+        .Help => (),
+        _ => assert false,
+    }
+    match parse_args([]) {
+        .Invalid { message } => assert message == "missing input file",
+        _ => assert false,
+    }
+    match parse_args(["doc.json", "extra.json"]) {
+        .Invalid { message } => assert message == "unexpected argument \"extra.json\"",
+        _ => assert false,
+    }
+    match parse_args(["doc.json", "--bogus"]) {
+        .Invalid { message } => assert message == "unknown option \"--bogus\"",
+        _ => assert false,
+    }
+    match parse_args(["doc.json", "-o"]) {
+        .Invalid { message } => assert message == "missing value for -o",
+        _ => assert false,
+    }
+    match parse_args(["doc.json", "--logo", "--landscape"]) {
+        .Invalid { message } => assert message == "missing value for --logo",
+        _ => assert false,
+    }
+    match parse_args(["doc.json", "--color", "plaid"]) {
+        .Invalid { message } => assert message == "invalid --color \"plaid\"",
+        _ => assert false,
+    }
+    match parse_args(["doc.json", "--size", "A4"]) {
+        .Invalid { message } => assert message == "invalid --size \"A4\" (expected a4 or letter)",
+        _ => assert false,
+    }
+}
+
+test "cli helpers: output names, asset dirs, status, warnings, and errors" {
+    assert default_output_path("proposal.json") == "proposal.pdf"
+    assert default_output_path("doc") == "doc.pdf"
+    assert default_output_path("-") == "-"
+    assert default_output_path("examples/quote.json") == "examples/quote.pdf"
+
+    assert output_label("-") == "stdout"
+    assert output_label("out.pdf") == "out.pdf"
+    assert status_line(3u64, "out.pdf") == "3 blocks -> out.pdf"
+    assert status_line(0u64, "-") == "0 blocks -> stdout"
+    assert warning_line(2u64) == "warning: 2 characters are not in the built-in fonts and were printed as ?"
+
+    assert input_dir("doc.json") == ""
+    assert input_dir("examples/doc.json") == "examples"
+    assert input_dir("/tmp/doc.json") == "/tmp"
+    assert input_dir("/doc.json") == "/"
+    assert input_dir("-") == ""
+    assert resolve_asset_path(input_dir("examples/doc.json"), "assets/chart.png") == "examples/assets/chart.png"
+    assert resolve_asset_path(input_dir("-"), "assets/chart.png") == "assets/chart.png"
+    assert resolve_asset_path(input_dir("/docs/doc.json"), "/abs/chart.png") == "/abs/chart.png"
+
+    let schema = DocError { path: "/blocks/1/type", message: "unknown block type \"chart\"" }
+    assert format_doc_error("proposal.json", schema) == "etch: proposal.json: /blocks/1/type: unknown block type \"chart\""
+    let malformed = DocError { path: "/", message: "invalid JSON" }
+    assert format_doc_error("doc.json", malformed) == "etch: doc.json: invalid JSON"
+    let root = DocError { path: "/", message: "expected object at document root, got array" }
+    assert format_doc_error("doc.json", root) == "etch: doc.json: /: expected object at document root, got array"
+
+    assert format_layout_error("doc.json", Error.BadImage { path: "assets/x.png" }) == "etch: assets/x.png: not an image Etch can read"
+    assert format_layout_error("doc.json", Error.Io { path: "assets/x.png" }) == "etch: could not read assets/x.png"
+    assert format_layout_error("doc.json", Error.TooManyColumns) == "etch: doc.json has too many columns to fit on a page; try --landscape or fewer columns"
+    assert format_layout_error("doc.json", Error.BlockTooLarge { index: 4u64 }) == "etch: doc.json: /blocks/4: block is too tall to fit on a page"
+    assert format_layout_error("doc.json", Error.InvalidPlan { index: 2u64 }) == "etch: doc.json: /blocks/2: could not lay out block"
+    assert format_layout_error("doc.json", Error.InvalidLayout) == "etch: doc.json: layout error: a block did not fit inside the page"
+}
+
+test "cli overrides: color, size, landscape, logo; landscape is never forced off" {
+    let doc = parse_document(std.bytes.of_str(r#"{"title":"T","brand":{"color":"red","logo":"old.png"},"page":{"size":"a4","landscape":true},"blocks":[]}"#))?
+    let opts = cli_options(["doc.json", "--color", "navy", "--size", "letter", "--logo", "new.png"])
+    apply_overrides(mut doc, opts)
+    assert doc.brand.color == NAVY
+    assert doc.page.size == PageSize.Letter
+    assert doc.page.landscape
+    assert doc.brand.logo == "new.png"
+
+    let portrait = parse_document(std.bytes.of_str(r#"{"title":"T","blocks":[]}"#))?
+    let opts2 = cli_options(["doc.json", "--landscape"])
+    apply_overrides(mut portrait, opts2)
+    assert portrait.page.landscape
+    assert portrait.page.size == PageSize.A4
+    assert portrait.brand.logo == ""
+}
+
+test "cli logo override: loads from cwd path and reports missing/bad paths" {
+    provide { std.sys.MemFs } {
+        let png = cli_png()?
+        std.sys.Fs.make_dir_all("brand")?
+        std.sys.Fs.write("brand/logo.png", png)?
+        let assets = Assets { pictures: [], logo: .None, image_slots: [] }
+        attach_cli_logo(mut assets, "brand/logo.png")?
+        assert assets.logo == .Some(0u64)
+        assert assets.pictures.len() == 1u64
+
+        attach_cli_logo(mut assets, "")?
+        assert assets.logo == .Some(0u64)
+
+        let missing = try {
+            attach_cli_logo(mut assets, "nope.png")?
+            ""
+        } catch {
+            Error.Io { path } => path,
+            Error.BadImage { path } => path,
+            Error.TooManyColumns => "too many",
+            Error.BlockTooLarge { .. } => "too large",
+            Error.InvalidPlan { .. } => "invalid plan",
+            Error.InvalidLayout => "invalid layout",
+        }
+        assert missing == "nope.png"
+
+        std.sys.Fs.write("bad.png", std.bytes.of_str("not an image"))?
+        let bad = try {
+            attach_cli_logo(mut assets, "bad.png")?
+            ""
+        } catch {
+            Error.Io { path } => path,
+            Error.BadImage { path } => path,
+            Error.TooManyColumns => "too many",
+            Error.BlockTooLarge { .. } => "too large",
+            Error.InvalidPlan { .. } => "invalid plan",
+            Error.InvalidLayout => "invalid layout",
+        }
+        assert bad == "bad.png"
+    }
+}
+
+// ── End-to-end CLI behavior (MemFs + captured stdio) ────────────────────────
+
+test "cli e2e: help goes to stdout; usage errors exit 2 on stderr" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        assert run_cli(["--help"]) == 0u8
+        let help = std.sys.Stdio.Capture.stdout_text()?
+        assert help.starts_with("usage: etch")
+        assert help.contains("--logo IMAGE")
+        assert help.contains("--validate")
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["-h"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == help
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+        cli_expect_exit([], 2u8, "", "etch: missing input file\n")?
+        cli_expect_exit(["doc.json", "extra.json"], 2u8, "", "etch: unexpected argument \"extra.json\"\n")?
+        cli_expect_exit(["doc.json", "--bogus"], 2u8, "", "etch: unknown option \"--bogus\"\n")?
+        cli_expect_exit(["doc.json", "-o"], 2u8, "", "etch: missing value for -o\n")?
+        cli_expect_exit(["doc.json", "--color", "plaid"], 2u8, "", "etch: invalid --color \"plaid\"\n")?
+        cli_expect_exit(["doc.json", "--size", "A3"], 2u8, "", "etch: invalid --size \"A3\" (expected a4 or letter)\n")?
+    }
+}
+
+test "cli e2e: default output naming and status line" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        cli_write("doc.json", r#"{"title":"Default","blocks":[{"type":"text","text":"Hello"}]}"#)?
+        assert run_cli(["doc.json"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "1 blocks -> doc.pdf\n"
+        let pdf = std.sys.Fs.read("doc.pdf")?
+        cli_assert_pdf(pdf)
+        assert cli_bytes_has(pdf, "/Title")
+
+        cli_reset()
+        cli_write("plain", r#"{"title":"Plain","blocks":[]}"#)?
+        assert run_cli(["plain", "--size", "letter"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "0 blocks -> plain.pdf\n"
+        let plain = std.sys.Fs.read("plain.pdf")?
+        cli_assert_pdf(plain)
+        assert cli_bytes_has(plain, "/MediaBox[0 0 612 792 ]")
+    }
+}
+
+test "cli e2e: stdin input, -o file, and raw PDF on stdout" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        std.sys.Stdio.Capture.feed_text(r#"{"title":"Piped","blocks":[{"type":"text","text":"From stdin"}]}"#)
+        assert run_cli(["-"]) == 0u8
+        let raw = std.sys.Stdio.Capture.stdout_bytes()
+        cli_assert_pdf(raw)
+        assert std.sys.Stdio.Capture.stderr_text()? == "1 blocks -> stdout\n"
+        assert !std.sys.Fs.exists("out.pdf")?
+
+        cli_reset()
+        cli_write("doc.json", r#"{"title":"Dash","blocks":[]}"#)?
+        assert run_cli(["doc.json", "-o", "-"]) == 0u8
+        let dash = std.sys.Stdio.Capture.stdout_bytes()
+        cli_assert_pdf(dash)
+        assert std.sys.Stdio.Capture.stderr_text()? == "0 blocks -> stdout\n"
+        assert !cli_bytes_has(dash, "blocks ->")
+
+        cli_reset()
+        std.sys.Stdio.Capture.feed_text(r#"{"title":"Piped","blocks":[]}"#)
+        assert run_cli(["-", "-o", "piped.pdf"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "0 blocks -> piped.pdf\n"
+        cli_assert_pdf(std.sys.Fs.read("piped.pdf")?)
+    }
+}
+
+test "cli e2e: --validate reads only the schema and prints INPUT: valid" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        cli_write("doc.json", r#"{"title":"Valid","brand":{"logo":"missing/logo.png"},"blocks":[{"type":"image","src":"missing/chart.png"},{"type":"text","text":"ok"}]}"#)?
+        assert run_cli(["doc.json", "--validate", "-o", "ignored.pdf"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "doc.json: valid\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert !std.sys.Fs.exists("ignored.pdf")?
+        assert !std.sys.Fs.exists("doc.pdf")?
+
+        cli_reset()
+        std.sys.Stdio.Capture.feed_text(r#"{"title":"Piped","blocks":[]}"#)
+        assert run_cli(["-", "--validate"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "-: valid\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+        cli_reset()
+        cli_write("bad.json", "{")?
+        assert run_cli(["bad.json", "--validate"]) == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "etch: bad.json: invalid JSON\n"
+
+        cli_reset()
+        cli_write("schema.json", r#"{"title":"Bad","blocks":[{"type":"chart"}]}"#)?
+        assert run_cli(["schema.json", "--validate"]) == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.starts_with("etch: schema.json: /blocks/0/type: unknown block type \"chart\"")
+        assert err.ends_with("\n")
+    }
+}
+
+test "cli e2e: overrides and CLI logo relative to cwd skip the JSON logo" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        let png = cli_png()?
+        std.sys.Fs.make_dir_all("brand")?
+        std.sys.Fs.write("brand/logo.png", png)?
+        std.sys.Fs.make_dir_all("sub")?
+        cli_write("sub/doc.json", r#"{"title":"Sub","brand":{"logo":"json-logo-missing.png"},"page":{"size":"a4","landscape":false},"blocks":[]}"#)?
+
+        assert run_cli(["sub/doc.json", "--logo", "brand/logo.png", "--color", "red", "--size", "letter", "--landscape", "-o", "out.pdf"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "0 blocks -> out.pdf\n"
+        let pdf = std.sys.Fs.read("out.pdf")?
+        cli_assert_pdf(pdf)
+        assert cli_bytes_has(pdf, "/MediaBox[0 0 792 612 ]")
+
+        cli_expect_exit(["sub/doc.json", "-o", "bad.pdf"], 1u8, "", "etch: could not read sub/json-logo-missing.png\n")?
+
+        cli_expect_exit(["sub/doc.json", "--logo", "missing.png", "--logo", "brand/logo.png", "-o", "ok.pdf"], 0u8, "", "0 blocks -> ok.pdf\n")?
+
+        cli_expect_exit(["sub/doc.json", "--logo", "missing.png", "-o", "x.pdf"], 1u8, "", "etch: could not read missing.png\n")?
+
+        std.sys.Fs.write("badlogo.png", std.bytes.of_str("not an image"))?
+        cli_expect_exit(["sub/doc.json", "--logo", "badlogo.png", "-o", "x.pdf"], 1u8, "", "etch: badlogo.png: not an image Etch can read\n")?
+
+        cli_reset()
+        assert run_cli(["sub/doc.json", "--logo", "brand/logo.png", "--size", "letter", "--size", "a4", "--color", "#1e3a8a", "-o", "last.pdf"]) == 0u8
+        let last = std.sys.Fs.read("last.pdf")?
+        cli_assert_pdf(last)
+        assert cli_bytes_has(last, "/MediaBox[0 0 595 842 ]")
+    }
+}
+
+test "cli e2e: JSON image assets resolve relative to input dir; stdin relative cwd" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        let png = cli_png()?
+        std.sys.Fs.make_dir_all("sub/assets")?
+        std.sys.Fs.write("sub/assets/chart.png", png)?
+        cli_write("sub/doc.json", r#"{"title":"Sub Image","blocks":[{"type":"image","src":"assets/chart.png","caption":"Chart"}]}"#)?
+        assert run_cli(["sub/doc.json", "-o", "sub-out.pdf"]) == 0u8
+        assert std.sys.Stdio.Capture.stderr_text()? == "1 blocks -> sub-out.pdf\n"
+        cli_assert_pdf(std.sys.Fs.read("sub-out.pdf")?)
+
+        cli_reset()
+        std.sys.Fs.make_dir_all("assets")?
+        std.sys.Fs.write("assets/stdin.png", png)?
+        std.sys.Stdio.Capture.feed_text(r#"{"title":"Stdin Image","blocks":[{"type":"image","src":"assets/stdin.png"}]}"#)
+        assert run_cli(["-", "-o", "stdin.pdf"]) == 0u8
+        assert std.sys.Stdio.Capture.stderr_text()? == "1 blocks -> stdin.pdf\n"
+        cli_assert_pdf(std.sys.Fs.read("stdin.pdf")?)
+    }
+}
+
+test "cli e2e: lost-character warning follows the status line" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        cli_write("lost.json", r#"{"title":"A → B","blocks":[]}"#)?
+        assert run_cli(["lost.json", "-o", "lost.pdf"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "0 blocks -> lost.pdf\nwarning: 1 characters are not in the built-in fonts and were printed as ?\n"
+        cli_assert_pdf(std.sys.Fs.read("lost.pdf")?)
+    }
+}
+
+test "cli e2e: runtime, input, and layout errors exit 1 with etch messages" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        cli_expect_exit(["missing.json"], 1u8, "", "etch: could not read missing.json\n")?
+
+        cli_write("bad.json", "not json")?
+        cli_expect_exit(["bad.json"], 1u8, "", "etch: bad.json: invalid JSON\n")?
+
+        cli_write("schema.json", r#"{"title":"Bad","blocks":[{"type":"chart"}]}"#)?
+        cli_expect_exit(["schema.json"], 1u8, "", "etch: schema.json: /blocks/0/type: unknown block type \"chart\" (expected text, kpis, callout, keyvalue, table, or image)\n")?
+
+        std.sys.Fs.make_dir_all("sub")?
+        std.sys.Fs.write("sub/bad.png", std.bytes.of_str("not an image"))?
+        cli_write("sub/bad.json", r#"{"title":"Bad Image","blocks":[{"type":"image","src":"bad.png"}]}"#)?
+        cli_expect_exit(["sub/bad.json", "-o", "out.pdf"], 1u8, "", "etch: sub/bad.png: not an image Etch can read\n")?
+        assert !std.sys.Fs.exists("out.pdf")?
+
+        cli_write("sub/missing.json", r#"{"title":"Missing Image","blocks":[{"type":"image","src":"nope.png"}]}"#)?
+        cli_expect_exit(["sub/missing.json"], 1u8, "", "etch: could not read sub/nope.png\n")?
+
+        cli_write("ok.json", r#"{"title":"OK","blocks":[]}"#)?
+        cli_expect_exit(["ok.json", "-o", "nodir/out.pdf"], 1u8, "", "etch: could not write nodir/out.pdf\n")?
+
+        let wide = std.bytes.Bytes.new()
+        wide.push_str(r#"{"title":"Wide","blocks":[{"type":"table","columns":["#)
+        for i in 0u64..30u64 {
+            if i > 0 { wide.push_byte(44u8) }
+            wide.push_str("\"Column ")
+            wide.push_u64(i)
+            wide.push_byte(34u8)
+        }
+        wide.push_str(r#"],"rows":[]}]}"#)
+        cli_write("wide.json", wide.to_str()?)?
+        cli_expect_exit(["wide.json", "-o", "wide.pdf"], 1u8, "", "etch: wide.json has too many columns to fit on a page; try --landscape or fewer columns\n")?
+
+        let tall = std.bytes.Bytes.new()
+        tall.push_str("{\"title\":\"Tall\",\"blocks\":[{\"type\":\"text\",\"text\":\"Intro\"},{\"type\":\"callout\",\"title\":\"Big\",\"body\":\"")
+        for i in 0u64..300u64 {
+            if i > 0 { tall.push_byte(32u8) }
+            tall.push_str("This is a very long callout line that repeats enough content to make the block taller than a page.")
+        }
+        tall.push_str("\"}]}")
+        cli_write("tall.json", tall.to_str()?)?
+        cli_expect_exit(["tall.json", "-o", "tall.pdf"], 1u8, "", "etch: tall.json: /blocks/1: block is too tall to fit on a page\n")?
+    }
+}
+
+// ── Full pipeline and committed examples ────────────────────────────────────
+
+test "cli e2e: full document with every block renders a valid deterministic PDF" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        let png = cli_png()?
+        std.sys.Fs.make_dir_all("assets")?
+        std.sys.Fs.make_dir_all("brand")?
+        std.sys.Fs.write("brand/logo.png", png)?
+        std.sys.Fs.write("assets/chart.png", png)?
+        let json = r##"{"title":"Full Report","subtitle":"All blocks","brand":{"color":"teal","logo":"brand/logo.png"},"page":{"size":"a4","landscape":false},"footer":{"text":"Confidential","audit":"Ref 1","page_numbers":true},"blocks":[{"type":"text","title":"Overview","text":"Paragraph one.\n\nParagraph two."},{"type":"kpis","title":"Numbers","items":[{"label":"One","value":"1"},{"label":"Two","value":"2","tone":"positive"}]},{"type":"callout","title":"Note","body":"Important detail.","tone":"warning"},{"type":"keyvalue","title":"Details","columns":2,"items":[{"key":"A","value":"1"},{"key":"B","value":"2"}]},{"type":"table","title":"Rates","columns":["Name","Change","Status"],"rows":[["Debit","-1.5%","At risk"],["Credit","+2.0%","Active"]],"signed":["Change"],"badges":{"Status":{"Active":"green","At risk":"amber"}}},{"type":"image","src":"assets/chart.png","caption":"Chart"}]}"##
+
+        cli_write("full.json", json)?
+        assert run_cli(["full.json", "-o", "full1.pdf"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "6 blocks -> full1.pdf\n"
+        let pdf1 = std.sys.Fs.read("full1.pdf")?
+        cli_assert_pdf(pdf1)
+        assert cli_bytes_has(pdf1, "/Title")
+        assert cli_bytes_has(pdf1, "/MediaBox[0 0 595 842 ]")
+
+        cli_reset()
+        assert run_cli(["full.json", "-o", "full2.pdf"]) == 0u8
+        assert std.sys.Stdio.Capture.stderr_text()? == "6 blocks -> full2.pdf\n"
+        let pdf2 = std.sys.Fs.read("full2.pdf")?
+        assert same(pdf1, pdf2)
+    }
+}
+
+test "examples: committed JSON files validate and render with real assets" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let paths = ["examples/proposal.json", "examples/statement.json", "examples/quote.json"]
+        for path in paths {
+            let bytes = std.sys.Fs.read(path)?
+            let doc = parse_document(bytes.view_of())?
+            let base = input_dir(path)
+            assert base == "examples"
+            let assets = load_assets(doc, base)?
+            let rendered = render(doc, assets)?
+            assert rendered.lost == 0u64
+            cli_assert_pdf(rendered.pdf)
+            assert cli_bytes_has(rendered.pdf, "/Title")
+            if path == "examples/proposal.json" {
+                assert rendered.pages == 1u64
+                assert doc.blocks.len() == 6u64
+                assert doc.page.size == PageSize.A4
+            }
+            if path == "examples/statement.json" {
+                assert rendered.pages >= 2u64
+                assert doc.footer.text == "PayPos · Partner commissions"
+            }
+            if path == "examples/quote.json" {
+                assert doc.page.landscape
+                assert rendered.pages >= 1u64
+                assert cli_bytes_has(rendered.pdf, "/MediaBox[0 0 842 595 ]")
+            }
+        }
+
+        let quote_bytes = std.sys.Fs.read("examples/quote.json")?
+        let quote_doc = parse_document(quote_bytes.view_of())?
+        let quote_assets = load_assets(quote_doc, "examples")?
+        assert quote_assets.logo == .Some(0u64)
+        assert quote_assets.pictures.len() == 2u64
+        assert quote_assets.image_slots.len() == 4u64
+        assert quote_assets.image_slots[2] == .Some(1u64)
+    }
+}

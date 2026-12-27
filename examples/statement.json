@@ -1,0 +1,560 @@
+{
+  "title": "Commission Statement",
+  "subtitle": "March 2026 · Partner channel",
+  "brand": {
+    "color": "#0e7490",
+    "logo": "../brand/logo.jpg"
+  },
+  "page": {
+    "size": "a4",
+    "landscape": false
+  },
+  "footer": {
+    "text": "PayPos · Partner commissions",
+    "audit": "Generated 2026-04-02 · Statement PS-2026-03",
+    "page_numbers": true
+  },
+  "blocks": [
+    {
+      "type": "text",
+      "title": "Summary",
+      "text": "This statement lists the commission earned on partner-originated payments settled in March 2026. Amounts are shown in USD before withholding and are paid on the 15th of the following month.\n\nRows marked Pending are awaiting merchant settlement confirmation; Review rows are held until the partner completes the onboarding checklist."
+    },
+    {
+      "type": "keyvalue",
+      "title": "Partner details",
+      "columns": 2,
+      "items": [
+        {
+          "key": "Partner",
+          "value": "Luciano Ferreyra"
+        },
+        {
+          "key": "Period",
+          "value": "1-31 March 2026"
+        },
+        {
+          "key": "Tier",
+          "value": "Gold (1.25%)"
+        },
+        {
+          "key": "Settlement date",
+          "value": "15 April 2026"
+        }
+      ]
+    },
+    {
+      "type": "table",
+      "title": "Commission detail",
+      "columns": [
+        "Date",
+        "Merchant",
+        "Plan",
+        "Commission",
+        "Change",
+        "Status"
+      ],
+      "rows": [
+        [
+          "2026-03-01",
+          "Harbor & Pine Coffee",
+          "Starter",
+          "+$ 800",
+          "0.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-08",
+          "Bluebird Hardware",
+          "Growth",
+          "$ 1,010",
+          "-5.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-15",
+          "Old Mill Bakery",
+          "Scale",
+          "$ 1,220",
+          "+8.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-22",
+          "Lantern Books",
+          "Starter",
+          "$ 1,430",
+          "+21.0%",
+          "Pending"
+        ],
+        [
+          "2026-03-01",
+          "Quayside Fish Market",
+          "Growth",
+          "$ 1,640",
+          "-7.0%",
+          "Review"
+        ],
+        [
+          "2026-03-08",
+          "Marlowe Garden Supply",
+          "Scale",
+          "$ 1,850",
+          "+6.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-15",
+          "Cedar and Salt Kitchen",
+          "Starter",
+          "$ 2,060",
+          "+19.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-22",
+          "Atlas Bike Repair",
+          "Growth",
+          "$ 2,270",
+          "-9.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-01",
+          "Fable Stationery",
+          "Scale",
+          "$ 2,480",
+          "+4.0%",
+          "Pending"
+        ],
+        [
+          "2026-03-08",
+          "Bright Lane Pharmacy",
+          "Starter",
+          "$ 2,690",
+          "0.0%",
+          "Review"
+        ],
+        [
+          "2026-03-15",
+          "Kite Studio",
+          "Growth",
+          "$ 2,900",
+          "-11.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-22",
+          "Union Street Deli",
+          "Scale",
+          "+$ 3,110",
+          "+2.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-01",
+          "Northstar Dry Cleaning",
+          "Starter",
+          "$ 3,320",
+          "+15.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-08",
+          "Mesa Coffee Roasters",
+          "Growth",
+          "$ 3,530",
+          "-13.0%",
+          "Pending"
+        ],
+        [
+          "2026-03-15",
+          "Juniper Flowers",
+          "Scale",
+          "$ 3,740",
+          "0.0%",
+          "Review"
+        ],
+        [
+          "2026-03-22",
+          "Pinecrest Auto Care",
+          "Starter",
+          "$ 3,950",
+          "+13.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-01",
+          "Ravenwood Toys",
+          "Growth",
+          "$ 4,160",
+          "-15.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-08",
+          "Seabird Surf Shop",
+          "Scale",
+          "$ 3,770",
+          "-2.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-15",
+          "Thistle Tea House",
+          "Starter",
+          "$ 3,980",
+          "0.0%",
+          "Pending"
+        ],
+        [
+          "2026-03-22",
+          "Copper Kettle Diner",
+          "Growth",
+          "$ 4,190",
+          "-17.0%",
+          "Review"
+        ],
+        [
+          "2026-03-01",
+          "Harbor & Pine Coffee",
+          "Scale",
+          "$ 4,400",
+          "-4.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-08",
+          "Bluebird Hardware",
+          "Starter",
+          "$ 4,610",
+          "+9.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-15",
+          "Old Mill Bakery",
+          "Growth",
+          "+$ 4,820",
+          "+22.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-22",
+          "Lantern Books",
+          "Scale",
+          "$ 5,030",
+          "-6.0%",
+          "Pending"
+        ],
+        [
+          "2026-03-01",
+          "Quayside Fish Market",
+          "Starter",
+          "$ 5,240",
+          "+7.0%",
+          "Review"
+        ],
+        [
+          "2026-03-08",
+          "Marlowe Garden Supply",
+          "Growth",
+          "$ 1,250",
+          "+20.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-15",
+          "Cedar and Salt Kitchen",
+          "Scale",
+          "$ 1,460",
+          "-8.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-22",
+          "Atlas Bike Repair",
+          "Starter",
+          "$ 1,670",
+          "0.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-01",
+          "Fable Stationery",
+          "Growth",
+          "$ 1,880",
+          "+18.0%",
+          "Pending"
+        ],
+        [
+          "2026-03-08",
+          "Bright Lane Pharmacy",
+          "Scale",
+          "$ 2,090",
+          "-10.0%",
+          "Review"
+        ],
+        [
+          "2026-03-15",
+          "Kite Studio",
+          "Starter",
+          "$ 2,300",
+          "+3.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-22",
+          "Union Street Deli",
+          "Growth",
+          "$ 2,510",
+          "+16.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-01",
+          "Northstar Dry Cleaning",
+          "Scale",
+          "$ 2,720",
+          "-12.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-08",
+          "Mesa Coffee Roasters",
+          "Starter",
+          "+$ 2,330",
+          "+1.0%",
+          "Pending"
+        ],
+        [
+          "2026-03-15",
+          "Juniper Flowers",
+          "Growth",
+          "$ 2,540",
+          "+14.0%",
+          "Review"
+        ],
+        [
+          "2026-03-22",
+          "Pinecrest Auto Care",
+          "Scale",
+          "$ 2,750",
+          "-14.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-01",
+          "Ravenwood Toys",
+          "Starter",
+          "$ 2,960",
+          "0.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-08",
+          "Seabird Surf Shop",
+          "Growth",
+          "$ 3,170",
+          "+12.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-15",
+          "Thistle Tea House",
+          "Scale",
+          "$ 3,380",
+          "-16.0%",
+          "Pending"
+        ],
+        [
+          "2026-03-22",
+          "Copper Kettle Diner",
+          "Starter",
+          "$ 3,590",
+          "-3.0%",
+          "Review"
+        ],
+        [
+          "2026-03-01",
+          "Harbor & Pine Coffee",
+          "Growth",
+          "$ 3,800",
+          "+10.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-08",
+          "Bluebird Hardware",
+          "Scale",
+          "$ 4,010",
+          "-18.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-15",
+          "Old Mill Bakery",
+          "Starter",
+          "$ 4,220",
+          "-5.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-22",
+          "Lantern Books",
+          "Growth",
+          "$ 4,430",
+          "+8.0%",
+          "Pending"
+        ],
+        [
+          "2026-03-01",
+          "Quayside Fish Market",
+          "Scale",
+          "+$ 4,640",
+          "+21.0%",
+          "Review"
+        ],
+        [
+          "2026-03-08",
+          "Marlowe Garden Supply",
+          "Starter",
+          "$ 4,850",
+          "0.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-15",
+          "Cedar and Salt Kitchen",
+          "Growth",
+          "$ 5,060",
+          "+6.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-22",
+          "Atlas Bike Repair",
+          "Scale",
+          "$ 5,270",
+          "+19.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-01",
+          "Fable Stationery",
+          "Starter",
+          "$ 5,480",
+          "-9.0%",
+          "Pending"
+        ],
+        [
+          "2026-03-08",
+          "Bright Lane Pharmacy",
+          "Growth",
+          "$ 890",
+          "+4.0%",
+          "Review"
+        ],
+        [
+          "2026-03-15",
+          "Kite Studio",
+          "Scale",
+          "$ 1,100",
+          "+17.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-22",
+          "Union Street Deli",
+          "Starter",
+          "$ 1,310",
+          "-11.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-01",
+          "Northstar Dry Cleaning",
+          "Growth",
+          "$ 1,520",
+          "+2.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-08",
+          "Mesa Coffee Roasters",
+          "Scale",
+          "$ 1,730",
+          "+15.0%",
+          "Pending"
+        ],
+        [
+          "2026-03-15",
+          "Juniper Flowers",
+          "Starter",
+          "$ 1,940",
+          "0.0%",
+          "Review"
+        ],
+        [
+          "2026-03-22",
+          "Pinecrest Auto Care",
+          "Growth",
+          "+$ 2,150",
+          "0.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-01",
+          "Ravenwood Toys",
+          "Scale",
+          "$ 2,360",
+          "+13.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-08",
+          "Seabird Surf Shop",
+          "Starter",
+          "$ 2,570",
+          "-15.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-15",
+          "Thistle Tea House",
+          "Growth",
+          "$ 2,780",
+          "-2.0%",
+          "Pending"
+        ],
+        [
+          "2026-03-22",
+          "Copper Kettle Diner",
+          "Scale",
+          "$ 2,990",
+          "+11.0%",
+          "Review"
+        ]
+      ],
+      "align": [
+        "left",
+        "left",
+        "left",
+        "right",
+        "right",
+        "left"
+      ],
+      "signed": [
+        "Commission",
+        "Change"
+      ],
+      "badges": {
+        "Status": {
+          "Paid": "green",
+          "Pending": "amber",
+          "Review": "red"
+        }
+      }
+    }
+  ]
+}

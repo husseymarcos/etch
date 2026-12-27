@@ -1,0 +1,65 @@
+{
+  "title": "Catalog Quote",
+  "subtitle": "Prepared for Harbor & Pine Coffee · April 2026",
+  "brand": {
+    "color": "#1e3a8a",
+    "logo": "../brand/logo.jpg"
+  },
+  "page": {
+    "size": "a4",
+    "landscape": true
+  },
+  "footer": {
+    "text": "Etch Studio · Quote Q-2026-014",
+    "audit": "Valid through 30 April 2026 · Prices in USD",
+    "page_numbers": true
+  },
+  "blocks": [
+    {
+      "type": "kpis",
+      "title": "At a glance",
+      "items": [
+        {
+          "label": "Units",
+          "value": "300"
+        },
+        {
+          "label": "Unit price",
+          "value": "$ 18.50"
+        },
+        {
+          "label": "Estimated total",
+          "value": "$ 4,950.00"
+        },
+        {
+          "label": "Volume rebate",
+          "value": "5%",
+          "tone": "positive"
+        }
+      ]
+    },
+    {
+      "type": "table",
+      "title": "Line items",
+      "columns": ["Item", "SKU", "Qty", "Unit", "Total"],
+      "rows": [
+        ["Archive ledger, A5", "ET-LED-A5", "120", "$ 18.50", "$ 2,220.00"],
+        ["Cotton paper refill", "ET-PAP-CT", "300", "$ 4.20", "$ 1,260.00"],
+        ["Clothbound slipcase", "ET-SLP-CL", "120", "$ 11.00", "$ 1,320.00"],
+        ["Gift wrapping", "ET-GIFT", "60", "$ 2.50", "$ 150.00"]
+      ],
+      "align": ["left", "left", "right", "right", "right"]
+    },
+    {
+      "type": "image",
+      "src": "assets/chart.png",
+      "caption": "Projected monthly cost, 2026: current schedule vs proposed plan"
+    },
+    {
+      "type": "callout",
+      "title": "Lead time",
+      "body": "Production starts within 5 business days of approval. Bulk orders ship in two pallets with a single delivery window.",
+      "tone": "neutral"
+    }
+  ]
+}
