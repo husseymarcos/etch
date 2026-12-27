@@ -1,0 +1,114 @@
+namespace etch
+
+// ── Block dispatch contract ─────────────────────────────────────────────────
+//
+// Every block planner has the same shape:
+//
+//   plan_<kind>(index: u64, doc: Document, ctx: LayoutCtx,
+//               space: BlockSpace, assets: Assets) -> BlockPlan fails { Error }
+//
+// `index` is the block's index in `doc.blocks`, so a planner can read its
+// block with `doc.blocks[index]` and report `Error.BlockTooLarge { index }`.
+// Text is the exception: `plan_text(title, text, ctx, space)` is pure and
+// cannot fail. All printed text must come from `ctx.print(s)` (the document's
+// pre-converted WinAnsi pool; call `prepare_texts` before direct planner tests).
+// `flow_document` copies the text runs of returned plans into `Assets.copied`
+// before exposing pages, so returned `BlockPlan`/`Op` values never need to
+// borrow for longer than the planning call itself.
+
+/// Dispatches one block to its planner. `index` must be a valid index into
+/// `doc.blocks`.
+pub fn plan_block(index: u64, doc: Document, ctx: LayoutCtx, space: BlockSpace, assets: Assets) -> BlockPlan fails { Error } {
+    if index >= doc.blocks.len() { fail Error.InvalidPlan { index: index } }
+    match doc.blocks[index] {
+        .Text { title, text } => plan_text(title, text, ctx, space),
+        .Kpis { .. } => plan_kpis(index, doc, ctx, space, assets)?,
+        .Callout { .. } => plan_callout(index, doc, ctx, space, assets)?,
+        .KeyValue { .. } => plan_keyvalue(index, doc, ctx, space, assets)?,
+        .Table { .. } => plan_table(index, doc, ctx, space, assets)?,
+        .Image { .. } => plan_image(index, doc, ctx, space, assets)?,
+    }
+}
+
+/// Plans a text block: optional block title (`BLOCK_TITLE` bold 11pt in
+/// `accent.readable()`, followed by an 8pt gap), body at `BODY` with
+/// `BODY_LEADING` line height. Forced `\n` breaks come from `TextStyle.wrap`;
+/// blank lines remain as empty spans and consume one `BODY_LEADING` gap.
+///
+/// Pagination: piece 0 fits the current page when at least the title plus one
+/// body line (or one body line without a title) fits; otherwise `new_page` is
+/// true and piece 0 fits the fresh continuation capacity. Each later piece
+/// starts at content top on a fresh continuation page and holds as many lines
+/// as fit `space.fresh`.
+pub fn plan_text(title: str, text: str, ctx: LayoutCtx, space: BlockSpace) -> BlockPlan {
+    let (title_h, title_ops) = plan_block_title(title, ctx, TEXT_TITLE_GAP)
+    let body = ctx.print(text)
+    let spans: Vec<Span> = []
+    BODY.wrap(body, BODY.em(ctx.content_w), 0, ALL_LINES, mut spans)
+    let total_lines = spans.len()
+
+    let min_h = if total_lines > 0 { title_h + BODY_LEADING } else { title_h }
+    let new_page = min_h > space.current
+    let first_cap = if new_page { space.fresh } else { space.current }
+
+    let avail = first_cap - title_h
+    let first_lines = if avail <= 0 { 0u64 } else { (avail / BODY_LEADING).to_u64() }
+    if first_lines > total_lines { first_lines = total_lines }
+
+    let ops0: Vec<Op> = []
+    for op in move title_ops { ops0.push(op) }
+    for i in 0u64..first_lines {
+        let span = spans[i]
+        if span.a < span.b {
+            ops0.push(Op.Text {
+                x: 0,
+                y: title_h + i.to_i64() * BODY_LEADING,
+                text: body.line(span),
+                style: BODY,
+                color: INK,
+            })
+        }
+    }
+    let h0 = title_h + first_lines.to_i64() * BODY_LEADING
+
+    let per_fresh = (space.fresh / BODY_LEADING).to_u64()
+    let per_fresh = if per_fresh == 0 { 1u64 } else { per_fresh }
+    let extra = if total_lines > first_lines {
+        (total_lines - first_lines + per_fresh - 1) / per_fresh
+    } else {
+        0u64
+    }
+    let has_first = h0 > 0 || ops0.len() > 0 || !title.is_empty()
+    let piece_count = (if has_first { 1u64 } else { 0u64 }) + extra
+    let pieces: Vec<BlockPiece> = std.Vec.filled<BlockPiece>(piece_count, BlockPiece { height: 0i64, ops: [] })
+    let pi = 0u64
+    if has_first {
+        pieces[pi] = BlockPiece { height: h0, ops: move ops0 }
+        pi = pi + 1
+    }
+
+    let next_line = first_lines
+    while next_line < total_lines {
+        let count = total_lines - next_line
+        if count > per_fresh { count = per_fresh }
+        let ops: Vec<Op> = Vec.with_capacity(count)
+        for j in 0u64..count {
+            let span = spans[next_line + j]
+            if span.a < span.b {
+                ops.push(Op.Text {
+                    x: 0,
+                    y: j.to_i64() * BODY_LEADING,
+                    text: body.line(span),
+                    style: BODY,
+                    color: INK,
+                })
+            }
+        }
+        let h = count.to_i64() * BODY_LEADING
+        pieces[pi] = BlockPiece { height: h, ops: move ops }
+        pi = pi + 1
+        next_line = next_line + count
+    }
+
+    BlockPlan { new_page: new_page, pieces: move pieces }
+}

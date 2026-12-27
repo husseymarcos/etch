@@ -1,0 +1,20 @@
+namespace etch
+
+// STUB MODULE — owned by issue #5 (04 · Table block).
+// Replace this stub with the full table planner (`plan_table`) and tests in
+// `table_tests.blood`. The signature below is the shared dispatch contract
+// documented in `blocks.blood`:
+//
+//   plan_table(index: u64, doc: Document, ctx: LayoutCtx,
+//              space: BlockSpace, assets: Assets) -> BlockPlan fails { Error }
+//
+// Read the block fields with `doc.blocks[index]` (expect `.Table { .. }`) and
+// emit piece-relative ops using `ctx.print(...)` for text bytes.
+pub fn plan_table(index: u64, doc: Document, ctx: LayoutCtx, space: BlockSpace, assets: Assets) -> BlockPlan fails { Error } {
+    let _ = index
+    let _ = doc
+    let _ = ctx
+    let _ = space
+    let _ = assets
+    BlockPlan { new_page: false, pieces: [] }
+}

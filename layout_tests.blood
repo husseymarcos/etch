@@ -1,0 +1,521 @@
+namespace etch
+
+priv fn lt_doc(title: str, blocks: Vec<Block>) -> Document {
+    Document {
+        title: title.clone(),
+        subtitle: "",
+        brand: Brand.default(),
+        page: PageSpec.default(),
+        footer: FooterSpec.default(),
+        blocks: blocks.clone(),
+    }
+}
+
+priv fn lt_text(title: str, text: str) -> Block {
+    Block.Text { title: title.clone(), text: text.clone() }
+}
+
+priv fn lt_assets() -> Assets {
+    Assets { pictures: [], logo: .None, image_slots: [] }
+}
+
+priv fn lt_text_at(page: Page, s: str) -> Option<(i64, i64, TextStyle, Color)> {
+    let want = std.bytes.of_str(s)
+    for op in page.ops {
+        match op {
+            .Text { x, y, text, style, color } => {
+                if same(text.bytes, want) { return .Some((x, y, style, color)) }
+            },
+            _ => (),
+        }
+    }
+    .None
+}
+
+priv fn lt_count_style(page: Page, style: TextStyle) -> u64 {
+    let n = 0u64
+    for op in page.ops {
+        match op {
+            .Text { text, style: st, .. } => {
+                if st == style && text.bytes.len() > 0 { n = n + 1 }
+            },
+            _ => (),
+        }
+    }
+    n
+}
+
+priv fn lt_count_dots(page: Page) -> u64 {
+    let n = 0u64
+    for op in page.ops {
+        match op {
+            .Text { text, .. } => {
+                if same(text.bytes, std.bytes.of_str("...")) { n = n + 1 }
+            },
+            _ => (),
+        }
+    }
+    n
+}
+
+priv fn lt_check_bounds(pages: Vec<Page>, page_w: i64, page_h: i64) {
+    for k in 0u64..pages.len() {
+        for op in pages[k].ops {
+            match op {
+                .Rect { x, y, w, h, .. } | .Pill { x, y, w, h, .. } | .Image { x, y, w, h, .. } => {
+                    assert x >= 0 && y >= 0 && w >= 0 && h >= 0
+                    assert x + w <= page_w && y + h <= page_h
+                },
+                .Text { x, y, text, style, .. } => {
+                    let w = style.measure(text)
+                    assert x >= 0 && y >= 0
+                    assert x + w <= page_w && y + style.size <= page_h
+                },
+            }
+        }
+    }
+}
+
+priv fn lt_find(haystack: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0 { return true }
+    if haystack.len() < needle.len() { return false }
+    let i = 0u64
+    while i + needle.len() <= haystack.len() {
+        let ok = true
+        let j = 0u64
+        while j < needle.len() {
+            if haystack[i + j] != needle[j] { ok = false; break }
+            j = j + 1
+        }
+        if ok { return true }
+        i = i + 1
+    }
+    false
+}
+
+priv fn lt_pdf_has(pdf: Vec<u8>, s: str) -> bool {
+    lt_find(pdf.view_of(), std.bytes.of_str(s))
+}
+
+priv fn lt_pdf_starts(pdf: Vec<u8>, s: str) -> bool {
+    let p = std.bytes.of_str(s)
+    if pdf.len() < p.len() { return false }
+    let i = 0u64
+    while i < p.len() {
+        if pdf[i] != p[i] { return false }
+        i = i + 1
+    }
+    true
+}
+
+priv fn lt_pdf_ends(pdf: Vec<u8>, s: str) -> bool {
+    let p = std.bytes.of_str(s)
+    if pdf.len() < p.len() { return false }
+    let off = pdf.len() - p.len()
+    let i = 0u64
+    while i < p.len() {
+        if pdf[off + i] != p[i] { return false }
+        i = i + 1
+    }
+    true
+}
+
+test "page geometry: A4, Letter, landscape, capacities and pixel boxes" {
+    assert page_dimensions(PageSpec { size: PageSize.A4, landscape: false }) == (59500i64, 84200i64)
+    assert page_dimensions(PageSpec { size: PageSize.Letter, landscape: false }) == (61200i64, 79200i64)
+    assert page_dimensions(PageSpec { size: PageSize.A4, landscape: true }) == (84200i64, 59500i64)
+    assert page_dimensions(PageSpec { size: PageSize.Letter, landscape: true }) == (79200i64, 61200i64)
+    assert content_width(59500) == 52300
+    assert content_bottom(84200) == 77600
+    assert continuation_content_top() == 6500
+    assert continuation_capacity(84200) == 71100
+    assert continuation_capacity(79200) == 66100
+    assert image_max_height(71100) == 31995
+    assert max_pixels(LOGO_W) == 583
+    assert max_pixels(LOGO_H) == 175
+    assert max_pixels(14000) == 583
+    assert max_pixels(4200) == 175
+    assert max_pixels(52300) == 2179
+    assert max_pixels(0) == 1
+}
+
+test "empty document is one page with header, rule and footer page number" {
+    let doc = lt_doc("Hello", [])
+    let assets = lt_assets()
+    let (pages, count, lost) = flow_document(doc, mut assets)?
+    assert count == 1u64
+    assert pages.len() == 1
+    assert lost == 0u64
+    let color = doc.brand.color.readable()
+    assert lt_text_at(pages[0], "Hello") == .Some((MARGIN, MARGIN, TITLE, color))
+    // First-page rule: 10pt below the title leading, 2pt tall, full width.
+    let rule_y = MARGIN + TITLE.size + HEAD_RULE_GAP
+    let found_rule = false
+    for op in pages[0].ops {
+        match op {
+            .Rect { x, y, w, h, color: c } => {
+                if y == rule_y && h == HEAD_RULE_H {
+                    assert x == MARGIN && w == content_width(59500)
+                    assert c == doc.brand.color
+                    found_rule = true
+                }
+            },
+            _ => (),
+        }
+    }
+    assert found_rule
+    let footer_y = content_bottom(84200) + FOOTER_TOP_GAP
+    let num = "Page 1 of 1"
+    let got = lt_text_at(pages[0], num)
+    assert got.is_some()
+    let .Some((nx, ny, nstyle, ncolor)) = got else { assert false }
+    assert ny == footer_y && nstyle == SMALL && ncolor == GRAY
+    assert nx + SMALL.measure(Printed { bytes: std.bytes.of_str(num) }) == 59500 - MARGIN
+    lt_check_bounds(pages, 59500, 84200)
+}
+
+test "chrome: logo box, wrapped title and subtitle, accent rule" {
+    let long_title = "Savings proposal for Comercio Sur with a title that wraps around the brand logo"
+    let long_subtitle = "Prepared for Comercio Sur S.A. - March 2026 - Account review and recommendations"
+    let doc = Document {
+        title: long_title.clone(),
+        subtitle: long_subtitle.clone(),
+        brand: Brand { color: NAVY, logo: "brand/logo.png" },
+        page: PageSpec.default(),
+        footer: FooterSpec.default(),
+        blocks: [],
+    }
+    let png = image.png_encode(image.Image { w: 20, h: 10, pixels: [200u8 for _ in 0..800] })?
+    let pic = load_picture(png, 583u32, 175u32)?
+    let assets = Assets { pictures: [pic], logo: .Some(0), image_slots: [] }
+    let (pages, count, lost) = flow_document(doc, mut assets)?
+    assert count == 1u64 && lost == 0u64
+    let page = pages[0]
+    // 2:1 logo fits inside 140x42pt at 84x42pt, top-right.
+    let logo_w = LOGO_H * 2
+    let logo_h = LOGO_H
+    let found_logo = false
+    let rule_y = 0i64
+    for op in page.ops {
+        match op {
+            .Image { x, y, w, h, picture } => {
+                assert picture == 0u64
+                assert x == 59500 - MARGIN - logo_w && y == MARGIN
+                assert w == logo_w && h == logo_h
+                found_logo = true
+            },
+            .Rect { x, y, w, h, .. } => {
+                if h == HEAD_RULE_H {
+                    assert x == MARGIN && w == content_width(59500)
+                    rule_y = y
+                }
+            },
+            _ => (),
+        }
+    }
+    assert found_logo
+    assert lt_count_style(page, TITLE) > 1u64
+    assert lt_count_style(page, SUBTITLE) > 0u64
+    let avail = content_width(59500) - logo_w - HEAD_GAP
+    for op in page.ops {
+        match op {
+            .Text { x, y, text, style, color } => {
+                if style == TITLE {
+                    assert color == NAVY.readable()
+                    assert x == MARGIN
+                    assert x + style.measure(text) <= MARGIN + avail
+                }
+                if style == SUBTITLE {
+                    assert color == GRAY
+                    assert x == MARGIN
+                    assert x + style.measure(text) <= MARGIN + avail
+                }
+            },
+            _ => (),
+        }
+    }
+    assert rule_y > MARGIN + logo_h
+    lt_check_bounds(pages, 59500, 84200)
+}
+
+test "footer text, audit, truncation, and page_numbers false" {
+    let footer = FooterSpec {
+        text: "Comercio Sur - Confidential",
+        audit: "Generated 2026-03-01 - Ref ET-1042",
+        page_numbers: true,
+    }
+    let doc = Document {
+        title: "Doc",
+        subtitle: "",
+        brand: Brand.default(),
+        page: PageSpec.default(),
+        footer: footer.clone(),
+        blocks: [],
+    }
+    let assets = lt_assets()
+    let (pages, count, _) = flow_document(doc, mut assets)?
+    assert count == 1u64
+    let footer_y = content_bottom(84200) + FOOTER_TOP_GAP
+    assert lt_text_at(pages[0], footer.text) == .Some((MARGIN, footer_y, SMALL, GRAY))
+    assert lt_text_at(pages[0], footer.audit) == .Some((MARGIN, footer_y + SMALL_LEADING, AUDIT, GRAY))
+    assert lt_text_at(pages[0], "Page 1 of 1").is_some()
+
+    // Long lines truncate with "..." to fit their half of the content width.
+    let long = "Confidential Comercio Sur document line that keeps going and going and going far past its half width limit"
+    let footer2 = FooterSpec { text: long.clone(), audit: long.clone(), page_numbers: false }
+    let doc2 = Document {
+        title: "Doc",
+        subtitle: "",
+        brand: Brand.default(),
+        page: PageSpec.default(),
+        footer: footer2.clone(),
+        blocks: [],
+    }
+    let assets2 = lt_assets()
+    let (pages2, _, _) = flow_document(doc2, mut assets2)?
+    assert lt_count_dots(pages2[0]) == 2u64
+    let half = content_width(59500) / 2
+    for op in pages2[0].ops {
+        match op {
+            .Text { x, y, text, style, .. } => {
+                if same(text.bytes, std.bytes.of_str("...")) {
+                    assert x + style.measure(text) <= MARGIN + half
+                }
+                if style == SMALL || style == AUDIT {
+                    assert text.bytes.len() > 0
+                }
+            },
+            _ => (),
+        }
+    }
+    let page_label = false
+    let page_prefix = std.bytes.of_str("Page ")
+    for op in pages2[0].ops {
+        match op {
+            .Text { text, .. } => {
+                if text.bytes.len() >= page_prefix.len() && same(text.bytes[0..page_prefix.len()], page_prefix) {
+                    page_label = true
+                }
+            },
+            _ => (),
+        }
+    }
+    assert !page_label
+    lt_check_bounds(pages2, 59500, 84200)
+}
+
+test "long text splits across pages with running header and Page k of N" {
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..150u64 {
+        b.push_str("Line ")
+        b.push_u64(i)
+        b.push_byte(10u8)
+    }
+    let text = b.to_str()?
+    let blocks: Vec<Block> = [lt_text("", text)]
+    let doc = lt_doc("Long", blocks)
+    let assets = lt_assets()
+    let (pages, count, lost) = flow_document(doc, mut assets)?
+    assert count >= 3u64
+    assert lost == 0u64
+    assert pages.len() == count
+    // All 150 body lines are present across pages.
+    let body_lines = 0u64
+    for k in 0u64..pages.len() {
+        body_lines = body_lines + lt_count_style(pages[k], BODY)
+        // Footer page number.
+        let want = "Page ${k + 1} of $count"
+        let got = lt_text_at(pages[k], want)
+        assert got.is_some()
+        let .Some((nx, _, _, _)) = got else { assert false }
+        assert nx > 0
+    }
+    assert body_lines == 150u64
+    // Continuation pages have the running header and 1pt rule.
+    for k in 1u64..pages.len() {
+        let head = lt_text_at(pages[k], "Long")
+        assert head.is_some()
+        let .Some((hx, hy, hstyle, hcolor)) = head else { assert false }
+        assert hx == MARGIN && hy == MARGIN && hstyle == RUNNING && hcolor == doc.brand.color.readable()
+        let rule_y = MARGIN + RUNNING_LEADING + RUNNING_RULE_GAP
+        let has_rule = false
+        for op in pages[k].ops {
+            match op {
+                .Rect { x, y, w, h, .. } => {
+                    if h == RUNNING_RULE_H && y == rule_y {
+                        assert x == MARGIN && w == content_width(59500)
+                        has_rule = true
+                    }
+                },
+                _ => (),
+            }
+        }
+        assert has_rule
+    }
+    lt_check_bounds(pages, 59500, 84200)
+}
+
+test "text block title, paragraph gap, and gap between blocks" {
+    let blocks: Vec<Block> = [
+        lt_text("Block Title", "First\n\nSecond"),
+        lt_text("", "Next"),
+    ]
+    let doc = lt_doc("Spacing", blocks)
+    let assets = lt_assets()
+    let (pages, count, _) = flow_document(doc, mut assets)?
+    assert count == 1u64
+    let first_top = MARGIN + TITLE.size + HEAD_RULE_GAP + HEAD_RULE_H + HEAD_RULE_AFTER
+    let title_h = BLOCK_TITLE.size + TEXT_TITLE_GAP
+    let head = lt_text_at(pages[0], "Block Title")
+    assert head == .Some((MARGIN, first_top, BLOCK_TITLE, doc.brand.color.readable()))
+    let first = lt_text_at(pages[0], "First")
+    assert first == .Some((MARGIN, first_top + title_h, BODY, INK))
+    let second = lt_text_at(pages[0], "Second")
+    assert second == .Some((MARGIN, first_top + title_h + 2 * BODY_LEADING, BODY, INK))
+    let block1_h = title_h + 3 * BODY_LEADING
+    let next = lt_text_at(pages[0], "Next")
+    assert next == .Some((MARGIN, first_top + block1_h + BLOCK_GAP, BODY, INK))
+    lt_check_bounds(pages, 59500, 84200)
+}
+
+test "lost characters count once per source string across all block kinds" {
+    let json = r#"{"title":"漢","subtitle":"字","footer":{"text":"€ ok","audit":"😀"},"blocks":[{"type":"text","title":"漢字","text":"A 漢 B"},{"type":"kpis","items":[{"label":"漢","value":"v"}]},{"type":"callout","body":"字"},{"type":"keyvalue","items":[{"key":"漢","value":"字"}]},{"type":"table","columns":["A","漢"],"rows":[["x","字"]]},{"type":"image","src":"unused.png","caption":"😀"}]}"#
+    let doc = parse_document(std.bytes.of_str(json))?
+    let assets = lt_assets()
+    let (pages, count, lost) = flow_document(doc, mut assets)?
+    assert count == 1u64
+    assert lost == 13u64
+    // Converted prints use "?" in the WinAnsi text bytes.
+    assert lt_text_at(pages[0], "?") == .Some((MARGIN, MARGIN, TITLE, doc.brand.color.readable()))
+    let has_body = false
+    for op in pages[0].ops {
+        match op {
+            .Text { text, .. } => {
+                if same(text.bytes, std.bytes.of_str("A ? B")) { has_body = true }
+            },
+            _ => (),
+        }
+    }
+    assert has_body
+    lt_check_bounds(pages, 59500, 84200)
+}
+
+test "letter landscape renders valid deterministic PDFs with all ops in bounds" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let subtitle = "Prepared for Comercio Sur S.A. - March 2026 - Long subtitle that wraps across lines"
+        let b = std.bytes.Bytes.new()
+        for i in 0u64..20u64 {
+            b.push_str("Row $i with some body copy that wraps across the landscape content width.\n")
+        }
+        let text = b.to_str()?
+        let footer = FooterSpec {
+            text: "Comercio Sur - Confidential",
+            audit: "Generated 2026-03-01 - Ref ET-1042",
+            page_numbers: true,
+        }
+        let blocks: Vec<Block> = [
+            lt_text("Overview", text),
+            lt_text("Second", "Another block follows the first one."),
+        ]
+        let doc = Document {
+            title: "Landscape Report",
+            subtitle: subtitle.clone(),
+            brand: Brand { color: TEAL, logo: "" },
+            page: PageSpec { size: PageSize.Letter, landscape: true },
+            footer: footer.clone(),
+            blocks: blocks.clone(),
+        }
+        let assets = lt_assets()
+        let r1 = render(doc, assets)?
+        let r2 = render(doc, assets)?
+        assert same(r1.pdf, r2.pdf)
+        assert r1.pages == r2.pages && r1.lost == r2.lost
+        assert r1.lost == 0u64
+        assert lt_pdf_starts(r1.pdf, "%PDF-1.4")
+        assert lt_pdf_ends(r1.pdf, "%%EOF")
+        assert lt_pdf_has(r1.pdf, "/MediaBox[0 0 792 612 ]")
+        assert lt_pdf_has(r1.pdf, "/Producer(Etch)")
+        // Flow once more to inspect every op's page bounds.
+        let assets2 = lt_assets()
+        let (pages, count, _) = flow_document(doc, mut assets2)?
+        assert count == r1.pages && count == 1u64
+        lt_check_bounds(pages, 79200, 61200)
+    }
+}
+
+test "load_assets resolves paths, dedupes, and reports IO/image errors" {
+    provide { std.sys.MemFs } {
+        assert resolve_asset_path("/base", "a.png") == "/base/a.png"
+        assert resolve_asset_path("/base/", "a.png") == "/base/a.png"
+        assert resolve_asset_path("", "a.png") == "a.png"
+        assert resolve_asset_path(".", "a.png") == "a.png"
+        assert resolve_asset_path("/base", "/abs/a.png") == "/abs/a.png"
+
+        let png = image.png_encode(image.Image { w: 2, h: 2, pixels: [255u8 for _ in 0..16] })?
+        std.sys.Fs.make_dir_all("/doc/brand")?
+        std.sys.Fs.make_dir_all("/doc/assets")?
+        std.sys.Fs.write("/doc/brand/logo.png", png)?
+        std.sys.Fs.write("/doc/assets/chart.png", png)?
+        std.sys.Fs.write("/doc/bad.png", std.bytes.of_str("not an image"))?
+
+        let json = r#"{"title":"Doc","brand":{"logo":"brand/logo.png"},"blocks":[{"type":"image","src":"assets/chart.png"},{"type":"text","text":"hi"},{"type":"image","src":"assets/chart.png"}]}"#
+        let doc = parse_document(std.bytes.of_str(json))?
+        let assets = load_assets(doc, "/doc")?
+        assert assets.logo == .Some(0u64)
+        assert assets.pictures.len() == 2u64
+        assert assets.image_slots.len() == 3u64
+        assert assets.image_slots[0] == .Some(1u64)
+        assert assets.image_slots[1] == .None
+        assert assets.image_slots[2] == .Some(1u64)
+        assert assets.texts.len() == 0u64
+
+        let missing_json = r#"{"title":"Doc","blocks":[{"type":"image","src":"nope.png"}]}"#
+        let missing = parse_document(std.bytes.of_str(missing_json))?
+        let missing_path = try {
+            let _ = load_assets(missing, "/doc")?
+            ""
+        } catch {
+            Error.Io { path } => path,
+            Error.BadImage { .. } => "bad image",
+            Error.TooManyColumns => "too many columns",
+            Error.BlockTooLarge { .. } => "block too large",
+            Error.InvalidPlan { .. } => "invalid plan",
+            Error.InvalidLayout => "invalid layout",
+        }
+        assert missing_path == "/doc/nope.png"
+
+        let bad_json = r#"{"title":"Doc","blocks":[{"type":"image","src":"bad.png"}]}"#
+        let bad = parse_document(std.bytes.of_str(bad_json))?
+        let bad_path = try {
+            let _ = load_assets(bad, "/doc")?
+            ""
+        } catch {
+            Error.BadImage { path } => path,
+            Error.Io { .. } => "io",
+            Error.TooManyColumns => "too many columns",
+            Error.BlockTooLarge { .. } => "block too large",
+            Error.InvalidPlan { .. } => "invalid plan",
+            Error.InvalidLayout => "invalid layout",
+        }
+        assert bad_path == "/doc/bad.png"
+    }
+}
+
+test "prepare_texts and layout_ctx support direct planner calls" {
+    let blocks: Vec<Block> = [lt_text("Heading", "Direct body")]
+    let doc = lt_doc("Direct", blocks)
+    let assets = lt_assets()
+    let lost = prepare_texts(doc, mut assets)
+    assert lost == 0u64
+    assert assets.texts.len() > 0u64
+    let ctx = layout_ctx(doc, assets)
+    match doc.blocks[0] {
+        .Text { title, text } => {
+            let plan = plan_text(title, text, ctx, BlockSpace { current: 50000, fresh: 50000 })
+            assert plan.pieces.len() == 1
+            assert plan.pieces[0].height > 0
+            assert plan.pieces[0].ops.len() == 2
+        },
+        _ => assert false,
+    }
+}
