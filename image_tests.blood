@@ -1,0 +1,426 @@
+namespace etch
+
+const IT_CAPTION_GAP: i64 = 600
+
+priv fn it_picture(w: u32, h: u32) -> Picture fails { image.Error, BadPicture } {
+    let n = w.to_u64() * h.to_u64() * 4u64
+    let pixels: Vec<u8> = [255u8 for _ in 0..n]
+    let png = image.png_encode(image.Image { w: w, h: h, pixels: move pixels })?
+    load_picture(png, w, h)?
+}
+
+priv fn it_doc(caption: str) -> Document {
+    let blocks: Vec<Block> = [
+        Block.Image { src: "assets/chart.png", caption: caption.clone() },
+    ]
+    Document {
+        title: "Image Doc",
+        subtitle: "",
+        brand: Brand.default(),
+        page: PageSpec.default(),
+        footer: FooterSpec.default(),
+        blocks: blocks.clone(),
+    }
+}
+
+priv fn it_doc_with(blocks: Vec<Block>) -> Document {
+    Document {
+        title: "Image Doc",
+        subtitle: "",
+        brand: Brand.default(),
+        page: PageSpec.default(),
+        footer: FooterSpec.default(),
+        blocks: blocks.clone(),
+    }
+}
+
+priv fn it_custom_ctx(assets: Assets) -> LayoutCtx {
+    let texts = assets.texts.view_of()
+    LayoutCtx {
+        content_w: 10000,
+        accent: DEFAULT_COLOR,
+        page_w: 20000,
+        page_h: 20000,
+        fresh: 10000,
+        content_bottom: 10000,
+        texts: texts,
+    }
+}
+
+priv fn it_check_bounds(plan: BlockPlan, content_w: i64) {
+    assert plan.pieces.len() == 1
+    let piece = plan.pieces[0]
+    assert piece.height >= 0
+    for op in piece.ops {
+        match op {
+            .Image { x, y, w, h, .. } => {
+                assert x >= 0 && y >= 0 && w > 0 && h > 0
+                assert x + w <= content_w && y + h <= piece.height
+            },
+            .Text { x, y, text, style, .. } => {
+                let w = style.measure(text)
+                assert x >= 0 && y >= 0
+                assert x + w <= content_w && y + style.size <= piece.height
+            },
+            .Rect { x, y, w, h, .. } | .Pill { x, y, w, h, .. } => {
+                assert x >= 0 && y >= 0 && w >= 0 && h >= 0
+                assert x + w <= content_w && y + h <= piece.height
+            },
+        }
+    }
+}
+
+priv fn it_check_page_bounds(pages: Vec<Page>, page_w: i64, page_h: i64) {
+    for k in 0u64..pages.len() {
+        for op in pages[k].ops {
+            match op {
+                .Rect { x, y, w, h, .. } | .Pill { x, y, w, h, .. } | .Image { x, y, w, h, .. } => {
+                    assert x >= 0 && y >= 0 && w >= 0 && h >= 0
+                    assert x + w <= page_w && y + h <= page_h
+                },
+                .Text { x, y, text, style, .. } => {
+                    let w = style.measure(text)
+                    assert x >= 0 && y >= 0
+                    assert x + w <= page_w && y + style.size <= page_h
+                },
+            }
+        }
+    }
+}
+
+priv fn it_bad_image_path(doc: Document, mut assets: Assets, space: BlockSpace) -> str {
+    try {
+        let _ = prepare_texts(doc, mut assets)
+        let ctx = layout_ctx(doc, assets)
+        let _ = plan_image(0, doc, ctx, space, assets)?
+        ""
+    } catch {
+        Error.BadImage { path } => path,
+        Error.TooManyColumns => "too many columns",
+        Error.BlockTooLarge { .. } => "block too large",
+        Error.Io { .. } => "io",
+        Error.InvalidPlan { .. } => "invalid plan",
+        Error.InvalidLayout => "invalid layout",
+    }
+}
+
+test "image: wide picture scales to content width with no caption spacing" {
+    let doc = it_doc("")
+    let pic = it_picture(200, 100)?
+    let assets = Assets { pictures: [pic], logo: .None, image_slots: [.Some(0u64)] }
+    let _ = prepare_texts(doc, mut assets)
+    let ctx = layout_ctx(doc, assets)
+    assert ctx.content_w == 52300
+    assert ctx.fresh == 71100
+    let space = BlockSpace { current: ctx.fresh, fresh: ctx.fresh }
+    let plan = plan_image(0, doc, ctx, space, assets)?
+    assert !plan.new_page
+    assert plan.pieces.len() == 1
+    assert plan.pieces[0].height == 26150
+    assert plan.pieces[0].ops.len() == 1
+    match plan.pieces[0].ops[0] {
+        .Image { x, y, w, h, picture } => {
+            assert picture == 0u64
+            assert x == 0 && y == 0
+            assert w == 52300 && h == 26150
+            assert w * 100 == h * 200
+        },
+        _ => assert false,
+    }
+    it_check_bounds(plan, ctx.content_w)
+}
+
+test "image: tall picture is capped at 45% of fresh height and centered" {
+    let doc = it_doc("")
+    let pic = it_picture(50, 200)?
+    let assets = Assets { pictures: [pic], logo: .None, image_slots: [.Some(0u64)] }
+    let _ = prepare_texts(doc, mut assets)
+    let ctx = layout_ctx(doc, assets)
+    let max_h = image_max_height(ctx.fresh)
+    assert max_h == 31995
+    assert max_h * 100 / ctx.fresh == 45
+    let space = BlockSpace { current: ctx.fresh, fresh: ctx.fresh }
+    let plan = plan_image(0, doc, ctx, space, assets)?
+    assert !plan.new_page
+    assert plan.pieces[0].height == max_h
+    match plan.pieces[0].ops[0] {
+        .Image { x, y, w, h, picture } => {
+            assert picture == 0u64
+            assert y == 0 && h == max_h
+            assert w == max_h * 50 / 200
+            assert w == 7998
+            assert x == 22151
+            assert (ctx.content_w - w) - 2 * x <= 1
+            // Integer floor preserves the aspect ratio within one unit.
+            assert w * 200 <= h * 50 && (w + 1) * 200 > h * 50
+        },
+        _ => assert false,
+    }
+    it_check_bounds(plan, ctx.content_w)
+}
+
+test "image: single-line caption is centered, muted, and 6pt below" {
+    let caption = "Monthly cost, 2026"
+    let doc = it_doc(caption.clone())
+    let pic = it_picture(200, 100)?
+    let assets = Assets { pictures: [pic], logo: .None, image_slots: [.Some(0u64)] }
+    let _ = prepare_texts(doc, mut assets)
+    let ctx = layout_ctx(doc, assets)
+    let space = BlockSpace { current: ctx.fresh, fresh: ctx.fresh }
+    let plan = plan_image(0, doc, ctx, space, assets)?
+    assert plan.pieces[0].height == 26150 + IT_CAPTION_GAP + SMALL_LEADING
+    assert plan.pieces[0].ops.len() == 2
+    let printed = ctx.print(caption)
+    let lw = SMALL.measure(printed)
+    match plan.pieces[0].ops[1] {
+        .Text { x, y, text, style, color } => {
+            assert same(text.bytes, printed.bytes)
+            assert style == SMALL
+            assert color == GRAY
+            assert y == 26150 + IT_CAPTION_GAP
+            assert x == (ctx.content_w - lw) / 2
+            assert x >= 0 && x + lw <= ctx.content_w
+        },
+        _ => assert false,
+    }
+    it_check_bounds(plan, ctx.content_w)
+}
+
+test "image: multi-line caption wraps to content width and advances leading" {
+    let caption = "Monthly operating cost across every branch and region for the 2026 planning cycle, comparing the current provider with the proposed rate plan and showing the projected savings after migration for each business unit and customer segment."
+    let doc = it_doc(caption.clone())
+    let pic = it_picture(200, 100)?
+    let assets = Assets { pictures: [pic], logo: .None, image_slots: [.Some(0u64)] }
+    let _ = prepare_texts(doc, mut assets)
+    let ctx = layout_ctx(doc, assets)
+    let printed = ctx.print(caption)
+    let spans: Vec<Span> = []
+    SMALL.wrap(printed, SMALL.em(ctx.content_w), 0, ALL_LINES, mut spans)
+    assert spans.len() >= 2u64
+    let space = BlockSpace { current: ctx.fresh, fresh: ctx.fresh }
+    let plan = plan_image(0, doc, ctx, space, assets)?
+    assert plan.pieces[0].height == 26150 + IT_CAPTION_GAP + spans.len().to_i64() * SMALL_LEADING
+    let op_index = 1u64
+    let line_index = 0i64
+    for span in spans {
+        let expected = printed.line(span)
+        if span.a < span.b {
+            match plan.pieces[0].ops[op_index] {
+                .Text { x, y, text, style, color } => {
+                    assert same(text.bytes, expected.bytes)
+                    assert style == SMALL
+                    assert color == GRAY
+                    assert y == 26150 + IT_CAPTION_GAP + line_index * SMALL_LEADING
+                    let lw = SMALL.measure(expected)
+                    assert x == (ctx.content_w - lw) / 2
+                    assert x >= 0 && x + lw <= ctx.content_w
+                },
+                _ => assert false,
+            }
+            op_index = op_index + 1
+        }
+        line_index = line_index + 1
+    }
+    assert op_index == plan.pieces[0].ops.len()
+    it_check_bounds(plan, ctx.content_w)
+}
+
+test "image: box max height is 45% of ctx.fresh" {
+    let doc = it_doc("")
+    let pic = it_picture(40, 40)?
+    let assets = Assets { pictures: [pic], logo: .None, image_slots: [.Some(0u64)] }
+    let _ = prepare_texts(doc, mut assets)
+    let ctx = it_custom_ctx(assets)
+    let space = BlockSpace { current: 10000, fresh: 10000 }
+    let plan = plan_image(0, doc, ctx, space, assets)?
+    assert plan.pieces[0].height == 4500
+    match plan.pieces[0].ops[0] {
+        .Image { x, y, w, h, picture } => {
+            assert picture == 0u64
+            assert x == 2750 && y == 0 && w == 4500 && h == 4500
+        },
+        _ => assert false,
+    }
+    it_check_bounds(plan, ctx.content_w)
+}
+
+test "image: atomic placement moves to a new page and fails when taller than fresh" {
+    let doc = it_doc("")
+    let pic = it_picture(200, 100)?
+    let assets = Assets { pictures: [pic], logo: .None, image_slots: [.Some(0u64)] }
+    let _ = prepare_texts(doc, mut assets)
+    let ctx = layout_ctx(doc, assets)
+    // Total block height is 26150: fits exactly, and one unit less needs a new page.
+    let exact = plan_image(0, doc, ctx, BlockSpace { current: 26150, fresh: 26150 }, assets)?
+    assert !exact.new_page
+    assert exact.pieces[0].height == 26150
+    let move_over = plan_image(0, doc, ctx, BlockSpace { current: 26149, fresh: 26150 }, assets)?
+    assert move_over.new_page
+    assert move_over.pieces[0].height == 26150
+    let too_tall = try {
+        let _ = plan_image(0, doc, ctx, BlockSpace { current: 0, fresh: 26149 }, assets)?
+        999u64
+    } catch {
+        Error.BlockTooLarge { index } => index,
+        Error.BadImage { .. } => 999u64,
+        Error.TooManyColumns => 999u64,
+        Error.Io { .. } => 999u64,
+        Error.InvalidPlan { .. } => 999u64,
+        Error.InvalidLayout => 999u64,
+    }
+    assert too_tall == 0u64
+}
+
+test "image: block index resolves slot and picture dims; errors report block index" {
+    let blocks: Vec<Block> = [
+        Block.Text { title: "", text: "Intro" },
+        Block.Image { src: "assets/chart.png", caption: "" },
+    ]
+    let doc = it_doc_with(blocks)
+    let wide = it_picture(200, 100)?
+    let tall = it_picture(20, 60)?
+    let assets = Assets { pictures: [wide, tall], logo: .None, image_slots: [.None, .Some(1u64)] }
+    let _ = prepare_texts(doc, mut assets)
+    let ctx = layout_ctx(doc, assets)
+    let plan = plan_image(1, doc, ctx, BlockSpace { current: ctx.fresh, fresh: ctx.fresh }, assets)?
+    assert !plan.new_page
+    match plan.pieces[0].ops[0] {
+        .Image { x, y, w, h, picture } => {
+            assert picture == 1u64
+            assert y == 0 && h == 31995
+            assert w == 31995 * 20 / 60
+            assert x == (ctx.content_w - w) / 2
+        },
+        _ => assert false,
+    }
+    it_check_bounds(plan, ctx.content_w)
+
+    let too_tall = try {
+        let _ = plan_image(1, doc, ctx, BlockSpace { current: 0, fresh: 100 }, assets)?
+        999u64
+    } catch {
+        Error.BlockTooLarge { index } => index,
+        Error.BadImage { .. } => 999u64,
+        Error.TooManyColumns => 999u64,
+        Error.Io { .. } => 999u64,
+        Error.InvalidPlan { .. } => 999u64,
+        Error.InvalidLayout => 999u64,
+    }
+    assert too_tall == 1u64
+}
+
+test "image: missing or invalid picture slots fail BadImage; short slots skip" {
+    let doc = it_doc("")
+    let pic = it_picture(200, 100)?
+    // A present .None slot for an image block means its picture was not loaded.
+    let none_assets = Assets { pictures: [pic], logo: .None, image_slots: [.None] }
+    assert it_bad_image_path(doc, mut none_assets, BlockSpace { current: 50000, fresh: 71100 }) == "assets/chart.png"
+    // A picture index outside the stored picture list is also a bad image.
+    let oob_assets = Assets { pictures: [it_picture(200, 100)?], logo: .None, image_slots: [.Some(3u64)] }
+    assert it_bad_image_path(doc, mut oob_assets, BlockSpace { current: 50000, fresh: 71100 }) == "assets/chart.png"
+    // A zero-sized picture is rejected the same way.
+    let zero = Picture { w: 0u32, h: 10u32, data: [], jpeg: false, gray: false, mask: [] }
+    let zero_assets = Assets { pictures: [zero], logo: .None, image_slots: [.Some(0u64)] }
+    assert it_bad_image_path(doc, mut zero_assets, BlockSpace { current: 50000, fresh: 71100 }) == "assets/chart.png"
+    // Hand-built layout fixtures may omit image_slots entirely; skip such blocks.
+    let empty_assets = Assets { pictures: [], logo: .None, image_slots: [] }
+    let _ = prepare_texts(doc, mut empty_assets)
+    let ctx = layout_ctx(doc, empty_assets)
+    let plan = plan_image(0, doc, ctx, BlockSpace { current: 50000, fresh: 71100 }, empty_assets)?
+    assert !plan.new_page
+    assert plan.pieces.len() == 0u64
+}
+
+test "image: planning is deterministic" {
+    let caption = "Monthly cost, 2026"
+    let doc = it_doc(caption.clone())
+    let pic = it_picture(200, 100)?
+    let assets = Assets { pictures: [pic], logo: .None, image_slots: [.Some(0u64)] }
+    let _ = prepare_texts(doc, mut assets)
+    let ctx = layout_ctx(doc, assets)
+    let space = BlockSpace { current: ctx.fresh, fresh: ctx.fresh }
+    let p1 = plan_image(0, doc, ctx, space, assets)?
+    let p2 = plan_image(0, doc, ctx, space, assets)?
+    assert p1.new_page == p2.new_page
+    assert p1.pieces.len() == 1u64 && p2.pieces.len() == 1u64
+    assert p1.pieces[0].height == p2.pieces[0].height
+    assert p1.pieces[0].ops.len() == p2.pieces[0].ops.len()
+    for i in 0u64..p1.pieces[0].ops.len() {
+        match p1.pieces[0].ops[i] {
+            .Image { x, y, w, h, picture } => {
+                match p2.pieces[0].ops[i] {
+                    .Image { x: x2, y: y2, w: w2, h: h2, picture: picture2 } => {
+                        assert x == x2 && y == y2 && w == w2 && h == h2
+                        assert picture == picture2
+                    },
+                    _ => assert false,
+                }
+            },
+            .Text { x, y, text, style, color } => {
+                match p2.pieces[0].ops[i] {
+                    .Text { x: x2, y: y2, text: text2, style: style2, color: color2 } => {
+                        assert x == x2 && y == y2
+                        assert same(text.bytes, text2.bytes)
+                        assert style == style2 && color == color2
+                    },
+                    _ => assert false,
+                }
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "image: flow places image blocks and shared deduped slots with captions" {
+    let blocks: Vec<Block> = [
+        Block.Image { src: "assets/chart.png", caption: "First" },
+        Block.Image { src: "assets/chart.png", caption: "Second" },
+    ]
+    let doc = it_doc_with(blocks)
+    let pic = it_picture(20, 10)?
+    let assets = Assets {
+        pictures: [pic],
+        logo: .None,
+        image_slots: [.Some(0u64), .Some(0u64)],
+    }
+    let (pages, count, lost) = flow_document(doc, mut assets)?
+    assert count == 1u64
+    assert lost == 0u64
+    let first_top = MARGIN + TITLE.size + HEAD_RULE_GAP + HEAD_RULE_H + HEAD_RULE_AFTER
+    let block_h = 26150 + IT_CAPTION_GAP + SMALL_LEADING
+    let second_top = first_top + block_h + BLOCK_GAP
+    let images = 0u64
+    for op in pages[0].ops {
+        match op {
+            .Image { x, y, w, h, picture } => {
+                assert picture == 0u64
+                assert x == MARGIN && w == 52300 && h == 26150
+                assert y == first_top || y == second_top
+                images = images + 1
+            },
+            _ => (),
+        }
+    }
+    assert images == 2u64
+    let caption_first = false
+    let caption_second = false
+    for op in pages[0].ops {
+        match op {
+            .Text { y, text, style, color, .. } => {
+                if style == SMALL && color == GRAY {
+                    if same(text.bytes, std.bytes.of_str("First")) {
+                        assert y == first_top + 26150 + IT_CAPTION_GAP
+                        caption_first = true
+                    }
+                    if same(text.bytes, std.bytes.of_str("Second")) {
+                        assert y == second_top + 26150 + IT_CAPTION_GAP
+                        caption_second = true
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    assert caption_first && caption_second
+    it_check_page_bounds(pages, 59500, 84200)
+}
