@@ -1,11 +1,382 @@
 namespace etch
 
-const USAGE: str = "usage: etch INPUT.json [-o OUT.pdf] [--logo IMAGE] [--color COLOR] [--size a4|letter] [--landscape] [--validate]"
+const USAGE: str = "usage: etch INPUT.json [-o OUT.pdf] [--logo IMAGE] [--color COLOR] [--size a4|letter] [--landscape] [--validate]
 
-/// Minimal placeholder until the CLI issue (#8) implements the full interface.
+  INPUT may be - to read the JSON document from standard input.
+
+  -o OUT.pdf        output path (default: INPUT with .json replaced by .pdf;
+                    - writes the PDF to standard output)
+  --logo IMAGE      override the document logo (relative to the current directory)
+  --color COLOR     override the brand accent color (name or hex, e.g. #15110e)
+  --size SIZE       page size: a4 or letter
+  --landscape       force landscape orientation
+  --validate        validate the JSON schema without reading assets or rendering
+  -h, --help        show this help
+
+  color names: red green blue amber purple teal pink gray navy"
+
+/// Parsed command-line options. `output` is only meaningful when `output_given`
+/// is true; `logo` is `.Some` only when `--logo` was passed (last one wins).
+@derive(Eq, Show)
+pub struct CliOptions {
+    pub input: str
+    pub output: str
+    pub output_given: bool
+    pub logo: Option<str>
+    pub color: Option<Color>
+    pub size: Option<PageSize>
+    pub landscape: bool
+    pub validate: bool
+}
+
+@derive(Eq, Show)
+pub enum CliParse {
+    Help
+    Invalid { message: str }
+    Run { options: CliOptions }
+}
+
+/// True when the next argument is usable as an option value: an argument can
+/// be missing at the end of the line, and another flag is not consumed as a
+/// value. A lone `-` is valid (for example `-o -`).
+priv fn value_follows(args: [str], i: u64) -> bool {
+    if i + 1 >= args.len() { return false }
+    let v = args[i + 1]
+    if v == "-" { return true }
+    !v.starts_with("-")
+}
+
+/// Parses CLI arguments without touching the filesystem or stdio.
+pub fn parse_args(args: [str]) -> CliParse {
+    for a in args {
+        if a == "-h" || a == "--help" { return .Help }
+    }
+    let input = ""
+    let input_given = false
+    let output = ""
+    let output_given = false
+    let logo: Option<str> = .None
+    let color: Option<Color> = .None
+    let size: Option<PageSize> = .None
+    let landscape = false
+    let validate = false
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--landscape" {
+            landscape = true
+        } else if a == "--validate" {
+            validate = true
+        } else if a == "-o" || a == "--logo" || a == "--color" || a == "--size" {
+            if !value_follows(args, i) {
+                return .Invalid { message: "missing value for $a" }
+            }
+            i = i + 1
+            let v = args[i].clone()
+            if a == "-o" {
+                output = move v
+                output_given = true
+            } else if a == "--logo" {
+                logo = .Some(move v)
+            } else if a == "--color" {
+                let .Some(c) = Color.parse(v) else {
+                    return .Invalid { message: "invalid --color \"$v\"" }
+                }
+                color = .Some(c)
+            } else {
+                if v == "a4" {
+                    size = .Some(PageSize.A4)
+                } else if v == "letter" {
+                    size = .Some(PageSize.Letter)
+                } else {
+                    return .Invalid { message: "invalid --size \"$v\" (expected a4 or letter)" }
+                }
+            }
+        } else if a == "-" || !a.starts_with("-") {
+            if input_given {
+                return .Invalid { message: "unexpected argument \"$a\"" }
+            }
+            input = move a
+            input_given = true
+        } else {
+            return .Invalid { message: "unknown option \"$a\"" }
+        }
+        i = i + 1
+    }
+    if !input_given {
+        return .Invalid { message: "missing input file" }
+    }
+    .Run {
+        options: CliOptions {
+            input: move input,
+            output: move output,
+            output_given: output_given,
+            logo: move logo,
+            color: move color,
+            size: move size,
+            landscape: landscape,
+            validate: validate,
+        },
+    }
+}
+
+/// Default output for an input path: stdin (`-`) goes to stdout (`-`);
+/// otherwise a trailing `.json` becomes `.pdf`, or `.pdf` is appended.
+pub fn default_output_path(input: str) -> str {
+    if input == "-" { return "-" }
+    if input.ends_with(".json") {
+        let stem = input[0..input.len() - 5].clone()
+        return "${stem}.pdf"
+    }
+    "${input}.pdf"
+}
+
+/// Output path for the parsed options, or `-` when writing to stdout.
+pub fn resolve_output(options: CliOptions) -> str {
+    if options.output_given { return options.output.clone() }
+    default_output_path(options.input)
+}
+
+/// The human-readable output name used in the status line.
+pub fn output_label(output: str) -> str {
+    if output == "-" { return "stdout" }
+    output.clone()
+}
+
+/// The success status line written to stderr after rendering.
+pub fn status_line(blocks: u64, output: str) -> str {
+    let target = output_label(output)
+    "${blocks} blocks -> ${target}"
+}
+
+/// The lost-character warning written to stderr after rendering.
+pub fn warning_line(lost: u64) -> str {
+    "warning: $lost characters are not in the built-in fonts and were printed as ?"
+}
+
+/// Directory used to resolve asset paths inside the JSON document: the
+/// directory containing the input file, or the current directory for stdin.
+pub fn input_dir(input: str) -> str {
+    if input == "-" { return "" }
+    let at = input.len()
+    let found: Option<u64> = .None
+    while at > 0 {
+        at = at - 1
+        if input.byte(at) == 47u8 {
+            found = .Some(at)
+            break
+        }
+    }
+    match found {
+        .None => "",
+        .Some(0) => "/",
+        .Some(k) => input[0..k].clone(),
+    }
+}
+
+/// Applies CLI overrides for color, page size, orientation, and logo to a
+/// parsed document. Asset loading for a `--logo` override is handled by the
+/// CLI itself (relative to the current directory) so the JSON logo is skipped.
+pub fn apply_overrides(mut doc: Document, options: CliOptions) {
+    if options.color is .Some(c) { doc.brand.color = c }
+    if options.size is .Some(s) { doc.page.size = s }
+    if options.landscape { doc.page.landscape = true }
+    if options.logo is .Some(path) { doc.brand.logo = path.clone() }
+}
+
+/// Formats a document schema/JSON error as a single `etch: ` line.
+pub fn format_doc_error(input: str, err: DocError) -> str {
+    if err.path == "/" && err.message.starts_with("invalid JSON") {
+        return "etch: $input: ${err.message}"
+    }
+    "etch: $input: ${err.path}: ${err.message}"
+}
+
+/// Formats a layout or asset error as a single `etch: ` line.
+pub fn format_layout_error(input: str, err: Error) -> str {
+    match err {
+        .BadImage { path } => "etch: $path: not an image Etch can read",
+        .TooManyColumns => "etch: $input has too many columns to fit on a page; try --landscape or fewer columns",
+        .BlockTooLarge { index } => "etch: $input: /blocks/$index: block is too tall to fit on a page",
+        .Io { path } => "etch: could not read $path",
+        .InvalidPlan { index } => "etch: $input: /blocks/$index: could not lay out block",
+        .InvalidLayout => "etch: $input: layout error: a block did not fit inside the page",
+    }
+}
+
+/// Writes a PDF file with normal readable permissions (unlike `Fs.write`,
+/// which is owner-only), or raw bytes to stdout when `path` is `-`.
+pub fn save(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, data)?
+}
+
+/// Loads a `--logo` override relative to the current working directory,
+/// appending it to `assets` and making it the brand logo.
+pub fn attach_cli_logo(mut assets: Assets, path: str) needs { std.sys.Fs } fails { Error } {
+    if path.is_empty() { return }
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => fail Error.Io { path: path.clone() },
+    }
+    let pic = try {
+        load_picture(bytes.view_of(), max_pixels(LOGO_W), max_pixels(LOGO_H))?
+    } catch {
+        BadPicture { .. } => fail Error.BadImage { path: path.clone() },
+    }
+    let idx = assets.pictures.len()
+    assets.pictures.push(move pic)
+    assets.logo = .Some(idx)
+}
+
+/// Writes output bytes to a file or stdout; returns false on any I/O error.
+priv fn write_output(output: str, data: [u8]) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if output == "-" {
+        try {
+            std.sys.Stdio.write_out(data)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    } else {
+        try {
+            save(output, data)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+}
+
+/// Runs the full CLI given its arguments and returns the process exit code.
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    match parse_args(args) {
+        .Help => {
+            try {
+                std.sys.Stdio.write_out("${USAGE}\n")?
+                0u8
+            } catch {
+                std.sys.IoError { .. } => 1u8,
+            }
+        },
+        .Invalid { message } => {
+            std.sys.Stdio.eprintln("etch: $message")
+            2u8
+        },
+        .Run { options } => run_command(options),
+    }
+}
+
+priv fn run_command(options: CliOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let input_bytes: Vec<u8> = if options.input == "-" {
+        let b = std.bytes.Bytes.new()
+        let ok = try {
+            while std.sys.Stdio.read_in(mut b)? > 0 {}
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !ok {
+            std.sys.Stdio.eprintln("etch: could not read -")
+            return 1u8
+        }
+        std.bytes.Bytes.into_vec(move b)
+    } else {
+        let data = try {
+            std.sys.Fs.read(options.input)?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("etch: could not read ${options.input}")
+                return 1u8
+            },
+        }
+        data
+    }
+
+    let doc = try {
+        parse_document(input_bytes.view_of())?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln(format_doc_error(options.input, e))
+            return 1u8
+        },
+    }
+
+    if options.validate {
+        try {
+            std.sys.Stdio.write_out("${options.input}: valid\n")?
+            0u8
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("etch: could not write stdout")
+                1u8
+            },
+        }
+    } else {
+        render_and_write(options, mut doc)
+    }
+}
+
+priv fn render_and_write(options: CliOptions, mut doc: Document) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    apply_overrides(mut doc, options)
+
+    // The CLI logo is resolved relative to the current directory, while
+    // JSON assets resolve relative to the input directory. Load the JSON
+    // assets without the override, then attach the override itself.
+    let cli_logo: Option<str> = match options.logo {
+        .Some(path) => .Some(path.clone()),
+        .None => .None,
+    }
+    if cli_logo is .Some(_) {
+        doc.brand.logo = ""
+    }
+
+    let assets = try {
+        load_assets(doc, input_dir(options.input))?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln(format_layout_error(options.input, e))
+            return 1u8
+        },
+    }
+    if cli_logo is .Some(path) {
+        try {
+            attach_cli_logo(mut assets, path)?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln(format_layout_error(options.input, e))
+                return 1u8
+            },
+        }
+    }
+
+    let rendered = try {
+        render(doc, assets)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln(format_layout_error(options.input, e))
+            return 1u8
+        },
+    }
+
+    let output = resolve_output(options)
+    if !write_output(output, rendered.pdf) {
+        let label = output_label(output)
+        std.sys.Stdio.eprintln("etch: could not write $label")
+        return 1u8
+    }
+    std.sys.Stdio.eprintln(status_line(doc.blocks.len(), output))
+    if rendered.lost > 0 {
+        std.sys.Stdio.eprintln(warning_line(rendered.lost))
+    }
+    0u8
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        std.sys.Stdio.eprintln(USAGE)
-        2u8
+        let args = std.os.args()
+        run_cli(args)
     }
 }

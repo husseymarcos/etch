@@ -1,0 +1,96 @@
+{
+  "title": "Savings Proposal",
+  "subtitle": "Prepared for Comercio Sur · March 2026",
+  "brand": {
+    "color": "#15110e",
+    "logo": "../brand/logo.jpg"
+  },
+  "page": {
+    "size": "a4",
+    "landscape": false
+  },
+  "footer": {
+    "text": "Comercio Sur · Confidential",
+    "audit": "Generated 2026-03-01 · Ref ET-1042",
+    "page_numbers": true
+  },
+  "blocks": [
+    {
+      "type": "text",
+      "title": "Overview",
+      "text": "Comercio Sur processes more than 14,000 card payments each month. This proposal compares the current acquiring schedule with our consolidated rate card, keeping the same settlement cycle and integration.\n\nThe plan lowers the variable debit and credit rates, waives the monthly platform fee for the first year, and adds a quarterly rate review."
+    },
+    {
+      "type": "kpis",
+      "title": "Monthly savings",
+      "items": [
+        {
+          "label": "Current monthly cost",
+          "value": "$ 420.000"
+        },
+        {
+          "label": "Proposed cost",
+          "value": "$ 295.000"
+        },
+        {
+          "label": "Monthly savings",
+          "value": "+$ 125.000",
+          "tone": "positive"
+        }
+      ]
+    },
+    {
+      "type": "callout",
+      "title": "Recommended plan",
+      "body": "Save $ 125.000 per month with the proposed rates. Annual savings reach $ 1.500.000 before volume rebates.",
+      "tone": "positive"
+    },
+    {
+      "type": "keyvalue",
+      "title": "Customer",
+      "columns": 2,
+      "items": [
+        {
+          "key": "Prepared for",
+          "value": "Comercio Sur S.A."
+        },
+        {
+          "key": "Date",
+          "value": "March 2026"
+        },
+        {
+          "key": "Account manager",
+          "value": "Marina Ortiz"
+        },
+        {
+          "key": "Contract term",
+          "value": "24 months"
+        }
+      ]
+    },
+    {
+      "type": "table",
+      "title": "Rate comparison",
+      "columns": ["Concept", "Current", "Proposed", "Diff", "Status"],
+      "rows": [
+        ["Debit rate", "1.20%", "0.80%", "-0.40%", "Active"],
+        ["Credit 1 payment", "3.15%", "2.10%", "-1.05%", "Active"],
+        ["Credit 3 payments", "4.10%", "3.25%", "-0.85%", "At risk"],
+        ["Platform fee", "$ 45.000", "$ 0", "-$ 45.000", "Active"]
+      ],
+      "align": ["left", "right", "right", "right", "left"],
+      "signed": ["Diff"],
+      "badges": {
+        "Status": {
+          "Active": "green",
+          "At risk": "amber"
+        }
+      }
+    },
+    {
+      "type": "text",
+      "title": "Next steps",
+      "text": "Approve the schedule by 31 March to keep the current settlement dates. We will prepare the revised merchant IDs and route the first invoice with the April statement."
+    }
+  ]
+}
