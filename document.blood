@@ -411,18 +411,24 @@ priv fn parse_table_rows(block: std.json.DocNode, bp: str, columns: [str]) -> Ve
     let rows = node.elems()
     let r = 0u64
     while rows.next(node) is .Some(row) {
-        let rowp = path_index(rp, r)
-        expect_array(row, rowp)?
+        // Error paths are built only on failure: a wide table would otherwise
+        // allocate two strings per cell (measured 140k allocations at 20k
+        // rows) for paths that are never reported.
+        if !row.is_array() {
+            fail error_at(path_index(rp, r), "expected array, got ${type_name(row)}")
+        }
         if row.len() != ncols {
-            fail error_at(rowp, "expected $ncols cells to match columns, got ${row.len()}")
+            fail error_at(path_index(rp, r), "expected $ncols cells to match columns, got ${row.len()}")
         }
         let cells: Vec<str> = Vec.with_capacity(ncols)
         let els = row.elems()
         let c = 0u64
         while els.next(row) is .Some(cell) {
-            let cellp = path_index(rowp, c)
-            let value = str_node(cell, cellp, false)?
-            cells.push(value)
+            if !cell.is_str() {
+                let cellp = path_index(path_index(rp, r), c)
+                fail error_at(cellp, "expected string, got ${type_name(cell)}")
+            }
+            cells.push(cell.as_str() ?? "")
             c = c + 1
         }
         out.push(cells)

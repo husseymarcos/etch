@@ -125,32 +125,47 @@ priv fn pill(mut o: std.bytes.Bytes, x: i64, y: i64, w: i64, h: i64, color: Colo
     o.push_str("l S Q\n")
 }
 
-priv fn show_text(mut o: std.bytes.Bytes, x: i64, baseline: i64, t: Printed, style: TextStyle, color: Color) {
-    o.push_str("BT ")
-    fill(mut o, color)
-    o.push_str(if style.bold { "/B " } else { "/R " })
-    num(mut o, style.size)
-    o.push_str("Tf 1 0 0 1 ")
-    num(mut o, x)
-    num(mut o, baseline)
-    o.push_str("Tm (")
-    for c in t.bytes {
-        if c == '(' || c == ')' || c == 92u8 { o.push_byte(92u8) }
-        o.push_byte(c)
-    }
-    o.push_str(")Tj ET\n")
-}
-
 priv fn draw_page_into(mut o: std.bytes.Bytes, page: Page, height: i64, n_pictures: u64) {
+    // Fill color and font are graphics/text state: they persist across ops
+    // (and across BT/ET), so re-emit them only when they change. Long runs
+    // of body text share both, which keeps the common case to positioning.
+    let fill_c: Option<Color> = .None
+    let font_bold = false
+    let font_size = 0i64
     for i in 0u64..page.ops.len() {
         let op = page.ops[i]
         match op {
             .Rect { x, y, w, h, color } => {
-                fill(mut o, color)
+                if fill_c != .Some(color) {
+                    fill(mut o, color)
+                    fill_c = .Some(color)
+                }
                 rect(mut o, x, height - y - h, w, h)
             },
             .Pill { x, y, w, h, color } => pill(mut o, x, y, w, h, color, height),
-            .Text { x, y, text, style, color } => show_text(mut o, x, height - (y + style.size), text, style, color),
+            .Text { x, y, text, style, color } => {
+                o.push_str("BT ")
+                if fill_c != .Some(color) {
+                    fill(mut o, color)
+                    fill_c = .Some(color)
+                }
+                if style.bold != font_bold || style.size != font_size {
+                    o.push_str(if style.bold { "/B " } else { "/R " })
+                    num(mut o, style.size)
+                    o.push_str("Tf ")
+                    font_bold = style.bold
+                    font_size = style.size
+                }
+                o.push_str("1 0 0 1 ")
+                num(mut o, x)
+                num(mut o, height - (y + style.size))
+                o.push_str("Tm (")
+                for c in text.bytes {
+                    if c == '(' || c == ')' || c == 92u8 { o.push_byte(92u8) }
+                    o.push_byte(c)
+                }
+                o.push_str(")Tj ET\n")
+            },
             .Image { x, y, w, h, picture } => {
                 if picture < n_pictures {
                     o.push_str("q ")

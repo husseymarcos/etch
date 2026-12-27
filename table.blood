@@ -6,7 +6,6 @@ namespace etch
 // contract. Every piece starts with the repeated column header row and its
 // ops are relative to the piece top-left corner.
 
-const ENDED: u64 = 0xffff_ffff_ffff_ffff
 /// Auto badge values get palette colors in first-appearance order. After
 /// this many auto values a column's remaining values fall back to gray.
 const MAX_BADGE_AUTO: u64 = 64
@@ -39,7 +38,6 @@ priv struct Slice {
     row: u64
     from: u64
     to: u64
-    resume: u64
 }
 
 priv fn empty_badge_look() -> BadgeLook {
@@ -69,12 +67,6 @@ priv fn has_break(p: Printed) -> bool {
         if c == 10u8 { return true }
     }
     false
-}
-
-/// Whether a cell renders on one line in `style`: no forced line break and
-/// its width fits the column's text room (in 1/1000 em).
-priv fn fits_style(style: TextStyle, p: Printed, room: i64) -> bool {
-    !has_break(p) && style.width(p) <= room
 }
 
 /// Length to leave for a line `em` wide (1/1000 em units).
@@ -142,94 +134,148 @@ priv fn badge_for(look: BadgeLook, cell: str, printed: Printed, col_w: i64) -> O
     .Some(BadgeHit { text_color: GRAY, tint: GRAY.tint(13), pill_w: w, h: BADGE_H })
 }
 
-priv fn row_line_count(ctx: LayoutCtx, row: [str], kinds: [LookKind], looks: [BadgeLook], widths: [i64], rooms: [i64]) -> u64 {
-    let max_lines = 1u64
-    for c in 0u64..row.len() {
-        let cell = row[c]
-        let printed = ctx.print(cell)
-        let badge_ok = false
-        if kinds[c] == LookKind.Badge {
-            if badge_for(looks[c], cell, printed, widths[c]) is .Some(_) { badge_ok = true }
-        }
-        if badge_ok { continue }
-        if fits_style(TABLE_BODY, printed, rooms[c]) { continue }
-        let spans: Vec<Span> = []
-        TABLE_BODY.wrap(printed, rooms[c], 0, ALL_LINES, mut spans)
-        if spans.len() > max_lines { max_lines = spans.len() }
-    }
-    max_lines
+/// Per-cell results of the one measuring pass over the table body, indexed
+/// by row * ncols + column. Badge hits, em widths, and signs are cached,
+/// and wrapped cells record their spans in a flat arena, so the render pass
+/// never re-wraps, re-measures, or re-scans badge names. Fitting and badge
+/// cells have `lens` 0; continuation slices of those cells emit nothing.
+priv struct CellCache {
+    arena: Vec<Span>
+    offs: Vec<u64>
+    lens: Vec<u64>
+    hits: Vec<Option<BadgeHit>>
+    emws: Vec<i64>
+    signs: Vec<i64>
+    row_lines: Vec<u64>
 }
 
-priv fn header_line_count(ctx: LayoutCtx, columns: [str], rooms: [i64]) -> u64 {
-    let max_lines = 1u64
-    for c in 0u64..columns.len() {
-        let printed = ctx.print(columns[c])
-        if fits_style(TABLE_HEAD, printed, rooms[c]) { continue }
-        let spans: Vec<Span> = []
-        TABLE_HEAD.wrap(printed, rooms[c], 0, ALL_LINES, mut spans)
-        if spans.len() > max_lines { max_lines = spans.len() }
-    }
-    max_lines
-}
-
-/// Reserves resume byte offsets for every slice of a split row, one entry per
-/// column per slice. Continuation slices pick up each wrapped cell where the
-/// previous slice stopped; cells that ended stay `ENDED`.
-priv fn reserve_resume(mut resume: Vec<u64>, ranges: [(u64, u64)], row: [str], ctx: LayoutCtx, kinds: [LookKind], looks: [BadgeLook], widths: [i64], rooms: [i64]) -> u64 {
-    let ncols = row.len()
-    let base = resume.len()
-    for _ in 0u64..ranges.len() * ncols { resume.push(ENDED) }
-    for k in 1u64..ranges.len() {
-        let from = ranges[k].0
+priv fn build_cell_cache(ctx: LayoutCtx, rows: [Vec<str>], kinds: [LookKind], looks: [BadgeLook], widths: [i64], rooms: [i64]) -> CellCache {
+    let ncols = kinds.len()
+    let total = rows.len() * ncols
+    let arena: Vec<Span> = []
+    let offs: Vec<u64> = Vec.with_capacity(total)
+    let lens: Vec<u64> = Vec.with_capacity(total)
+    let hits: Vec<Option<BadgeHit>> = Vec.with_capacity(total)
+    let emws: Vec<i64> = Vec.with_capacity(total)
+    let signs: Vec<i64> = Vec.with_capacity(total)
+    let row_lines: Vec<u64> = Vec.with_capacity(rows.len())
+    for r in 0u64..rows.len() {
+        let row = rows[r].view_of()
+        let max_lines = 1u64
         for c in 0u64..ncols {
             let cell = row[c]
             let printed = ctx.print(cell)
-            let badge_ok = false
-            if kinds[c] == LookKind.Badge {
-                if badge_for(looks[c], cell, printed, widths[c]) is .Some(_) { badge_ok = true }
+            let w = TABLE_BODY.width(printed)
+            emws.push(w)
+            signs.push(if kinds[c] == LookKind.Signed { printed.sign() } else { 0i64 })
+            let hit: Option<BadgeHit> = if kinds[c] == LookKind.Badge {
+                badge_for(looks[c], cell, printed, widths[c])
+            } else {
+                .None
             }
-            if badge_ok { continue }
-            if fits_style(TABLE_BODY, printed, rooms[c]) { continue }
+            hits.push(hit)
+            if hit is .Some(_) {
+                offs.push(0u64)
+                lens.push(0u64)
+                continue
+            }
+            if !has_break(printed) && w <= rooms[c] {
+                offs.push(0u64)
+                lens.push(0u64)
+                continue
+            }
             let spans: Vec<Span> = []
             TABLE_BODY.wrap(printed, rooms[c], 0, ALL_LINES, mut spans)
-            if from < spans.len() {
-                resume[base + k * ncols + c] = spans[from].a
-            }
+            offs.push(arena.len())
+            lens.push(spans.len())
+            for s in spans.view_of() { arena.push(s) }
+            if spans.len() > max_lines { max_lines = spans.len() }
         }
+        row_lines.push(max_lines)
     }
-    base
+    CellCache {
+        arena: move arena,
+        offs: move offs,
+        lens: move lens,
+        hits: move hits,
+        emws: move emws,
+        signs: move signs,
+        row_lines: move row_lines,
+    }
 }
 
-priv fn push_header_ops(mut ops: Vec<Op>, ctx: LayoutCtx, columns: [str], x: [i64], rooms: [i64], right: [bool], accent: Color, header_top: i64) {
+/// Per-column header cache, built once and reused by every piece's header
+/// row: wrapped spans in a flat arena with their page widths, em widths for
+/// fitting headers, and the tallest header's line count.
+priv struct HeadCache {
+    arena: Vec<Span>
+    offs: Vec<u64>
+    lens: Vec<u64>
+    emws: Vec<i64>
+    span_ws: Vec<i64>
+    lines: u64
+}
+
+priv fn build_header_cache(ctx: LayoutCtx, columns: [str], rooms: [i64]) -> HeadCache {
+    let arena: Vec<Span> = []
+    let offs: Vec<u64> = Vec.with_capacity(columns.len())
+    let lens: Vec<u64> = Vec.with_capacity(columns.len())
+    let emws: Vec<i64> = Vec.with_capacity(columns.len())
+    let span_ws: Vec<i64> = []
+    let lines = 1u64
+    for c in 0u64..columns.len() {
+        let printed = ctx.print(columns[c])
+        let w = TABLE_HEAD.width(printed)
+        emws.push(w)
+        if !has_break(printed) && w <= rooms[c] {
+            offs.push(0u64)
+            lens.push(0u64)
+            continue
+        }
+        let spans: Vec<Span> = []
+        TABLE_HEAD.wrap(printed, rooms[c], 0, ALL_LINES, mut spans)
+        offs.push(arena.len())
+        lens.push(spans.len())
+        for s in spans.view_of() {
+            arena.push(s)
+            span_ws.push(TABLE_HEAD.measure(printed.line(s)))
+        }
+        if spans.len() > lines { lines = spans.len() }
+    }
+    HeadCache {
+        arena: move arena,
+        offs: move offs,
+        lens: move lens,
+        emws: move emws,
+        span_ws: move span_ws,
+        lines: lines,
+    }
+}
+
+priv fn push_header_ops(mut ops: Vec<Op>, ctx: LayoutCtx, columns: [str], x: [i64], right: [bool], accent: Color, header_top: i64, cache: HeadCache) {
     let color = accent.on()
     for c in 0u64..columns.len() {
         let printed = ctx.print(columns[c])
         if printed.bytes.len() == 0 { continue }
         let left_x = x[c] + TABLE_PAD_X
         let right_x = x[c + 1] - TABLE_PAD_X
-        if fits_style(TABLE_HEAD, printed, rooms[c]) {
-            let len = TABLE_HEAD.measure(printed)
+        if cache.lens[c] == 0 {
+            let len = TABLE_HEAD.length(cache.emws[c])
             let tx = if right[c] { right_x - len } else { left_x }
             ops.push(Op.Text { x: tx, y: header_top + TABLE_PAD_Y, text: printed, style: TABLE_HEAD, color: color })
             continue
         }
-        let spans: Vec<Span> = []
-        TABLE_HEAD.wrap(printed, rooms[c], 0, ALL_LINES, mut spans)
-        for j in 0u64..spans.len() {
-            let span = spans[j]
+        let base = cache.offs[c]
+        for j in 0u64..cache.lens[c] {
+            let span = cache.arena[base + j]
             if span.a >= span.b { continue }
             let line = printed.line(span)
-            let len = TABLE_HEAD.measure(line)
+            let len = cache.span_ws[base + j]
             let tx = if right[c] { right_x - len } else { left_x }
             let ty = header_top + TABLE_PAD_Y + j.to_i64() * TABLE_LEADING
             ops.push(Op.Text { x: tx, y: ty, text: line, style: TABLE_HEAD, color: color })
         }
     }
-}
-
-priv fn sign_color(p: Printed) -> Color {
-    let sign = p.sign()
-    if sign > 0 { GREEN } else if sign < 0 { RED } else { INK }
 }
 
 pub fn plan_table(index: u64, doc: Document, ctx: LayoutCtx, space: BlockSpace, assets: Assets) -> BlockPlan fails { Error } {
@@ -374,21 +420,20 @@ priv fn plan_table_core(index: u64, title: str, columns: [str], rows: [Vec<str>]
 
     // ── Title, header row, and start-on-current-page rule ──────────────────
     let (title_h, title_ops) = plan_block_title(title, ctx, BLOCK_TITLE_GAP)
-    let header_lines = header_line_count(ctx, columns, rooms.view_of())
-    let header_h = row_height(header_lines)
+    let head_cache = build_header_cache(ctx, columns, rooms.view_of())
+    let header_h = row_height(head_cache.lines)
     if title_h + header_h > space.fresh { fail Error.BlockTooLarge { index: index } }
     if rows.len() > 0 && header_h + row_height(1) > space.fresh {
         fail Error.BlockTooLarge { index: index }
     }
 
-    let row_lines: Vec<u64> = Vec.with_capacity(rows.len())
-    for r in 0u64..rows.len() {
-        row_lines.push(row_line_count(ctx, rows[r].view_of(), kinds.view_of(), badge_looks.view_of(), widths.view_of(), rooms.view_of()))
-    }
+    // One measuring pass caches every cell's spans, badge hit, width, and
+    // sign; pagination and rendering below only read the cache.
+    let cells = build_cell_cache(ctx, rows, kinds.view_of(), badge_looks.view_of(), widths.view_of(), rooms.view_of())
     let need0 = if rows.len() == 0 {
         title_h + header_h
     } else {
-        title_h + header_h + row_height(row_lines[0])
+        title_h + header_h + row_height(cells.row_lines[0])
     }
     let new_page = need0 > space.current
     let base0 = if new_page { space.fresh } else { space.current }
@@ -401,14 +446,13 @@ priv fn plan_table_core(index: u64, title: str, columns: [str], rows: [Vec<str>]
     piece_slices.push(Vec.new<Slice>())
     let cur = 0u64
     let avail = cap0
-    let resume: Vec<u64> = []
 
     for r in 0u64..rows.len() {
-        let lines = row_lines[r]
+        let lines = cells.row_lines[r]
         let full_h = row_height(lines)
         if r == 0u64 {
             if full_h <= avail {
-                piece_slices[cur].push(Slice { row: r, from: 0, to: lines, resume: 0 })
+                piece_slices[cur].push(Slice { row: r, from: 0, to: lines })
                 avail = avail - full_h
                 continue
             }
@@ -416,7 +460,7 @@ priv fn plan_table_core(index: u64, title: str, columns: [str], rows: [Vec<str>]
                 piece_slices.push(Vec.new<Slice>())
                 cur = piece_slices.len() - 1
                 avail = cap_cont
-                piece_slices[cur].push(Slice { row: r, from: 0, to: lines, resume: 0 })
+                piece_slices[cur].push(Slice { row: r, from: 0, to: lines })
                 avail = avail - full_h
                 continue
             }
@@ -437,7 +481,6 @@ priv fn plan_table_core(index: u64, title: str, columns: [str], rows: [Vec<str>]
                 cur = piece_slices.len() - 1
                 avail = cap_cont
             }
-            let base = reserve_resume(mut resume, ranges.view_of(), rows[r].view_of(), ctx, kinds.view_of(), badge_looks.view_of(), widths.view_of(), rooms.view_of())
             for k in 0u64..ranges.len() {
                 if k > 0 {
                     piece_slices.push(Vec.new<Slice>())
@@ -447,13 +490,13 @@ priv fn plan_table_core(index: u64, title: str, columns: [str], rows: [Vec<str>]
                 let from_k = ranges[k].0
                 let to_k = ranges[k].1
                 let h = row_height(to_k - from_k)
-                piece_slices[cur].push(Slice { row: r, from: from_k, to: to_k, resume: base + k * ncols })
+                piece_slices[cur].push(Slice { row: r, from: from_k, to: to_k })
                 avail = avail - h
             }
             continue
         }
         if full_h <= avail {
-            piece_slices[cur].push(Slice { row: r, from: 0, to: lines, resume: 0 })
+            piece_slices[cur].push(Slice { row: r, from: 0, to: lines })
             avail = avail - full_h
             continue
         }
@@ -461,7 +504,7 @@ priv fn plan_table_core(index: u64, title: str, columns: [str], rows: [Vec<str>]
             piece_slices.push(Vec.new<Slice>())
             cur = piece_slices.len() - 1
             avail = cap_cont
-            piece_slices[cur].push(Slice { row: r, from: 0, to: lines, resume: 0 })
+            piece_slices[cur].push(Slice { row: r, from: 0, to: lines })
             avail = avail - full_h
             continue
         }
@@ -478,7 +521,6 @@ priv fn plan_table_core(index: u64, title: str, columns: [str], rows: [Vec<str>]
             cur = piece_slices.len() - 1
             avail = cap_cont
         }
-        let base = reserve_resume(mut resume, ranges.view_of(), rows[r].view_of(), ctx, kinds.view_of(), badge_looks.view_of(), widths.view_of(), rooms.view_of())
         for k in 0u64..ranges.len() {
             if k > 0 {
                 piece_slices.push(Vec.new<Slice>())
@@ -488,7 +530,7 @@ priv fn plan_table_core(index: u64, title: str, columns: [str], rows: [Vec<str>]
             let from_k = ranges[k].0
             let to_k = ranges[k].1
             let h = row_height(to_k - from_k)
-            piece_slices[cur].push(Slice { row: r, from: from_k, to: to_k, resume: base + k * ncols })
+            piece_slices[cur].push(Slice { row: r, from: from_k, to: to_k })
             avail = avail - h
         }
     }
@@ -517,7 +559,7 @@ priv fn plan_table_core(index: u64, title: str, columns: [str], rows: [Vec<str>]
         }
         let piece_h = stripe_y
 
-        // Badge pills sit behind their text.
+        // Badge pills sit behind their text (hits cached by the cell pass).
         let pill_y = header_top + header_h
         for slice in piece_slices[k] {
             let sh = row_height(slice.to - slice.from)
@@ -526,8 +568,7 @@ priv fn plan_table_core(index: u64, title: str, columns: [str], rows: [Vec<str>]
                     if kinds[c] != LookKind.Badge { continue }
                     let cell = rows[slice.row][c]
                     if cell.is_empty() { continue }
-                    let p = ctx.print(cell)
-                    if badge_for(badge_looks[c], cell, p, widths[c]) is .Some(hit) {
+                    if cells.hits[slice.row * ncols + c] is .Some(hit) {
                         ops.push(Op.Pill {
                             x: x[c] + TABLE_PAD_X,
                             y: pill_y + badge_pill_dy,
@@ -541,9 +582,9 @@ priv fn plan_table_core(index: u64, title: str, columns: [str], rows: [Vec<str>]
             pill_y = pill_y + sh
         }
 
-        push_header_ops(mut ops, ctx, columns, x.view_of(), rooms.view_of(), right.view_of(), accent, header_top)
+        push_header_ops(mut ops, ctx, columns, x.view_of(), right.view_of(), accent, header_top, head_cache)
 
-        // Body text and badge labels.
+        // Body text and badge labels, all served from the cell cache.
         let body_y = header_top + header_h
         for slice in piece_slices[k] {
             let sh = row_height(slice.to - slice.from)
@@ -551,16 +592,10 @@ priv fn plan_table_core(index: u64, title: str, columns: [str], rows: [Vec<str>]
             for c in 0u64..ncols {
                 let cell = rows[rindex][c]
                 if cell.is_empty() { continue }
+                let idx = rindex * ncols + c
                 let printed = ctx.print(rows[rindex][c])
-                let at = if slice.from == 0 {
-                    0u64
-                } else {
-                    let off = resume[slice.resume + c]
-                    if off == ENDED { continue }
-                    off
-                }
-                if slice.from == 0 && kinds[c] == LookKind.Badge {
-                    if badge_for(badge_looks[c], rows[rindex][c], printed, widths[c]) is .Some(hit) {
+                if slice.from == 0 {
+                    if cells.hits[idx] is .Some(hit) {
                         ops.push(Op.Text {
                             x: x[c] + TABLE_PAD_X + BADGE_PAD,
                             y: body_y + badge_text_dy,
@@ -570,24 +605,28 @@ priv fn plan_table_core(index: u64, title: str, columns: [str], rows: [Vec<str>]
                         })
                         continue
                     }
+                    if cells.lens[idx] == 0 {
+                        let len = TABLE_BODY.length(cells.emws[idx])
+                        let tx = if right[c] { x[c + 1] - TABLE_PAD_X - len } else { x[c] + TABLE_PAD_X }
+                        let color = if kinds[c] == LookKind.Signed {
+                            let s = cells.signs[idx]
+                            if s > 0 { GREEN } else if s < 0 { RED } else { INK }
+                        } else {
+                            INK
+                        }
+                        ops.push(Op.Text { x: tx, y: body_y + TABLE_PAD_Y, text: printed, style: TABLE_BODY, color: color })
+                        continue
+                    }
                 }
-                if slice.from == 0 && fits_style(TABLE_BODY, printed, rooms[c]) {
-                    let len = TABLE_BODY.measure(printed)
-                    let tx = if right[c] { x[c + 1] - TABLE_PAD_X - len } else { x[c] + TABLE_PAD_X }
-                    let color = if kinds[c] == LookKind.Signed { sign_color(printed) } else { INK }
-                    ops.push(Op.Text { x: tx, y: body_y + TABLE_PAD_Y, text: printed, style: TABLE_BODY, color: color })
-                    continue
-                }
-                let spans: Vec<Span> = []
-                let limit = slice.to - slice.from
-                TABLE_BODY.wrap(printed, rooms[c], at, limit, mut spans)
-                for j in 0u64..spans.len() {
-                    let span = spans[j]
+                if cells.lens[idx] == 0 { continue }
+                let base = cells.offs[idx]
+                for j in slice.from..slice.to {
+                    let span = cells.arena[base + j]
                     if span.a >= span.b { continue }
                     let line = printed.line(span)
                     let len = TABLE_BODY.measure(line)
                     let tx = if right[c] { x[c + 1] - TABLE_PAD_X - len } else { x[c] + TABLE_PAD_X }
-                    let ty = body_y + TABLE_PAD_Y + j.to_i64() * TABLE_LEADING
+                    let ty = body_y + TABLE_PAD_Y + (j - slice.from).to_i64() * TABLE_LEADING
                     ops.push(Op.Text { x: tx, y: ty, text: line, style: TABLE_BODY, color: INK })
                 }
             }
