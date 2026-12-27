@@ -1,0 +1,894 @@
+namespace etch
+
+priv fn ct_doc(blocks: Vec<Block>) -> Document {
+    Document {
+        title: "Doc",
+        subtitle: "",
+        brand: Brand.default(),
+        page: PageSpec.default(),
+        footer: FooterSpec.default(),
+        blocks: blocks.clone(),
+    }
+}
+
+priv fn ct_doc_accent(blocks: Vec<Block>, accent: Color) -> Document {
+    Document {
+        title: "Doc",
+        subtitle: "",
+        brand: Brand { color: accent, logo: "" },
+        page: PageSpec.default(),
+        footer: FooterSpec.default(),
+        blocks: blocks.clone(),
+    }
+}
+
+priv fn ct_assets() -> Assets {
+    Assets { pictures: [], logo: .None, image_slots: [] }
+}
+
+priv fn ct_check_piece(piece: BlockPiece, content_w: i64) {
+    assert piece.height >= 0
+    for op in piece.ops {
+        match op {
+            .Rect { x, y, w, h, .. } | .Pill { x, y, w, h, .. } | .Image { x, y, w, h, .. } => {
+                assert x >= 0 && y >= 0 && w >= 0 && h >= 0
+                assert x + w <= content_w && y + h <= piece.height
+            },
+            .Text { x, y, text, style, .. } => {
+                let w = style.measure(text)
+                assert x >= 0 && y >= 0
+                assert x + w <= content_w && y + style.size <= piece.height
+            },
+        }
+    }
+}
+
+priv fn ct_check_plan(plan: BlockPlan, content_w: i64, current: i64, fresh: i64) {
+    assert plan.pieces.len() > 0
+    for k in 0u64..plan.pieces.len() {
+        ct_check_piece(plan.pieces[k], content_w)
+    }
+    let first_cap = if plan.new_page { fresh } else { current }
+    assert plan.pieces[0].height <= first_cap
+    for k in 1u64..plan.pieces.len() {
+        assert plan.pieces[k].height <= fresh
+    }
+}
+
+priv fn ct_find_text(ops: [Op], s: str) -> Option<(i64, i64, TextStyle, Color)> {
+    let want = std.bytes.of_str(s)
+    for op in ops {
+        match op {
+            .Text { x, y, text, style, color } => {
+                if same(text.bytes, want) { return .Some((x, y, style, color)) }
+            },
+            _ => (),
+        }
+    }
+    .None
+}
+
+priv fn ct_same_ops(a: [Op], b: [Op]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        match a[i] {
+            .Rect { x, y, w, h, color } => {
+                match b[i] {
+                    .Rect { x: x2, y: y2, w: w2, h: h2, color: c2 } => {
+                        if x != x2 || y != y2 || w != w2 || h != h2 || color != c2 { return false }
+                    },
+                    _ => return false,
+                }
+            },
+            .Pill { x, y, w, h, color } => {
+                match b[i] {
+                    .Pill { x: x2, y: y2, w: w2, h: h2, color: c2 } => {
+                        if x != x2 || y != y2 || w != w2 || h != h2 || color != c2 { return false }
+                    },
+                    _ => return false,
+                }
+            },
+            .Text { x, y, text, style, color } => {
+                match b[i] {
+                    .Text { x: x2, y: y2, text: t2, style: s2, color: c2 } => {
+                        if x != x2 || y != y2 || style != s2 || color != c2 || !same(text.bytes, t2.bytes) { return false }
+                    },
+                    _ => return false,
+                }
+            },
+            .Image { x, y, w, h, picture } => {
+                match b[i] {
+                    .Image { x: x2, y: y2, w: w2, h: h2, picture: p2 } => {
+                        if x != x2 || y != y2 || w != w2 || h != h2 || picture != p2 { return false }
+                    },
+                    _ => return false,
+                }
+            },
+        }
+    }
+    true
+}
+
+priv fn ct_same_plan(a: BlockPlan, b: BlockPlan) -> bool {
+    if a.new_page != b.new_page || a.pieces.len() != b.pieces.len() { return false }
+    for i in 0u64..a.pieces.len() {
+        if a.pieces[i].height != b.pieces[i].height { return false }
+        if !ct_same_ops(a.pieces[i].ops, b.pieces[i].ops) { return false }
+    }
+    true
+}
+
+priv fn ct_check_page_bounds(pages: [Page], page_w: i64, page_h: i64) {
+    for k in 0u64..pages.len() {
+        for op in pages[k].ops {
+            match op {
+                .Rect { x, y, w, h, .. } | .Pill { x, y, w, h, .. } | .Image { x, y, w, h, .. } => {
+                    assert x >= 0 && y >= 0 && w >= 0 && h >= 0
+                    assert x + w <= page_w && y + h <= page_h
+                },
+                .Text { x, y, text, style, .. } => {
+                    let w = style.measure(text)
+                    assert x >= 0 && y >= 0
+                    assert x + w <= page_w && y + style.size <= page_h
+                },
+            }
+        }
+    }
+}
+
+priv fn ct_find_rect(ops: [Op], w_want: i64, h_want: i64, color_want: Color) -> Option<(i64, i64)> {
+    for op in ops {
+        match op {
+            .Rect { x, y, w, h, color } => {
+                if w == w_want && h == h_want && color == color_want { return .Some((x, y)) }
+            },
+            _ => (),
+        }
+    }
+    .None
+}
+
+// ── KPIs ────────────────────────────────────────────────────────────────────
+
+test "kpis: 1 to 4 equal-width cards with 10pt gaps" {
+    let n = 1u64
+    while n <= 4u64 {
+        let items: Vec<Kpi> = []
+        for _ in 0u64..n {
+            items.push(Kpi { label: "Label", value: "123", tone: Tone.Neutral })
+        }
+        let doc = ct_doc([Block.Kpis { title: "", items: items }])
+        let assets = ct_assets()
+        let _ = prepare_texts(doc, mut assets)
+        let ctx = layout_ctx(doc, assets)
+        let space = BlockSpace { current: 70000, fresh: 70000 }
+        let plan = plan_kpis(0, doc, ctx, space, assets)?
+        assert !plan.new_page && plan.pieces.len() == 1
+        ct_check_plan(plan, ctx.content_w, space.current, space.fresh)
+        let card_w = (ctx.content_w - (n - 1).to_i64() * 1000) / n.to_i64()
+        let bg_count = 0u64
+        let bar_count = 0u64
+        for op in plan.pieces[0].ops {
+            match op {
+                .Rect { x, y, w, h, color } => {
+                    if w == card_w {
+                        assert h > 0 && y == 0
+                        assert color == doc.brand.color.tint(8)
+                        bg_count = bg_count + 1
+                    }
+                    if w == 300 {
+                        assert h > 0 && y == 0
+                        assert color == doc.brand.color
+                        bar_count = bar_count + 1
+                    }
+                },
+                _ => (),
+            }
+        }
+        assert bg_count == n && bar_count == n
+        for i in 0u64..n {
+            let want_x = i.to_i64() * (card_w + 1000)
+            let seen = false
+            for op in plan.pieces[0].ops {
+                match op {
+                    .Rect { x, w, color, .. } => {
+                        if w == card_w && x == want_x && color == doc.brand.color.tint(8) { seen = true }
+                    },
+                    _ => (),
+                }
+            }
+            assert seen
+        }
+        n = n + 1
+    }
+}
+
+test "kpis: shared tallest height, tones, tints, padding, and wrapped text" {
+    let items: Vec<Kpi> = [
+        Kpi { label: "Short", value: "1", tone: Tone.Neutral },
+        Kpi { label: "A long label that wraps onto more than one line inside a quarter width card", value: "2", tone: Tone.Positive },
+        Kpi { label: "Negative", value: "-$ 125.000 is a long value that must wrap inside the narrow card width too", tone: Tone.Negative },
+        Kpi { label: "Warn", value: "3", tone: Tone.Warning },
+    ]
+    let doc = ct_doc_accent([Block.Kpis { title: "Monthly metrics", items: items }], TEAL)
+    let assets = ct_assets()
+    let _ = prepare_texts(doc, mut assets)
+    let ctx = layout_ctx(doc, assets)
+    let space = BlockSpace { current: 70000, fresh: 70000 }
+    let plan = plan_kpis(0, doc, ctx, space, assets)?
+    assert !plan.new_page && plan.pieces.len() == 1
+    ct_check_plan(plan, ctx.content_w, space.current, space.fresh)
+    let ops = plan.pieces[0].ops
+    let title_h = BLOCK_TITLE.size + BLOCK_TITLE_GAP
+    assert ct_find_text(ops, "Monthly metrics") == .Some((0, 0, BLOCK_TITLE, TEAL.readable()))
+
+    let card_w = (ctx.content_w - 3 * 1000) / 4
+    let inner_w = card_w - 300 - 2400
+    let card_h: i64 = -1
+    let rects = 0u64
+    for op in ops {
+        match op {
+            .Rect { x, y, w, h, color } => {
+                if w == card_w {
+                    if card_h < 0 { card_h = h }
+                    assert h == card_h && y == title_h
+                    rects = rects + 1
+                    let i = x / (card_w + 1000)
+                    let expected_tone = match i {
+                        0 => TEAL,
+                        1 => GREEN,
+                        2 => RED,
+                        _ => AMBER,
+                    }
+                    assert color == expected_tone.tint(8)
+                }
+            },
+            _ => (),
+        }
+    }
+    assert rects == 4 && card_h > 0
+    let bars = 0u64
+    for op in ops {
+        match op {
+            .Rect { x, y, w, h, color } => {
+                if w == 300 {
+                    assert h == card_h && y == title_h
+                    let i = x / (card_w + 1000)
+                    let expected_tone = match i {
+                        0 => TEAL,
+                        1 => GREEN,
+                        2 => RED,
+                        _ => AMBER,
+                    }
+                    assert color == expected_tone
+                    bars = bars + 1
+                }
+            },
+            _ => (),
+        }
+    }
+    assert bars == 4
+
+    // Neutral card's exact geometry: 12pt padding, 3pt bar, label then value.
+    assert ct_find_text(ops, "Short") == .Some((1500, title_h + 1200, KPI_LABEL, GRAY))
+    assert ct_find_text(ops, "1") == .Some((1500, title_h + 1200 + 1100 + 400, KPI_VALUE, INK))
+
+    let label_ops = 0u64
+    let value_ops = 0u64
+    let saw_positive_color = false
+    let saw_negative_color = false
+    let saw_warning_color = false
+    for op in ops {
+        match op {
+            .Text { x, y, text, style, color } => {
+                if style == KPI_LABEL || style == KPI_VALUE {
+                    assert x >= 1500
+                    assert x + style.measure(text) <= ctx.content_w - 1200
+                    let i = x / (card_w + 1000)
+                    if style == KPI_LABEL {
+                        assert color == GRAY
+                        assert y >= title_h + 1200
+                        label_ops = label_ops + 1
+                    } else {
+                        let expected_color = match i {
+                            0 => INK,
+                            1 => GREEN.readable(),
+                            2 => RED.readable(),
+                            _ => AMBER.readable(),
+                        }
+                        assert color == expected_color
+                        assert y >= title_h + 1200
+                        value_ops = value_ops + 1
+                        if i == 1 { saw_positive_color = true }
+                        if i == 2 { saw_negative_color = true }
+                        if i == 3 { saw_warning_color = true }
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    assert label_ops > 4u64 && value_ops > 4u64
+    assert saw_positive_color && saw_negative_color && saw_warning_color
+    // Wrapped lines stay inside the card's padded inner width.
+    let max_text_right: i64 = 0
+    for op in ops {
+        match op {
+            .Text { x, text, style, .. } => {
+                if style == KPI_LABEL || style == KPI_VALUE {
+                    let r = x + style.measure(text)
+                    if r > max_text_right { max_text_right = r }
+                }
+            },
+            _ => (),
+        }
+    }
+    assert max_text_right <= ctx.content_w - 1200
+}
+
+test "kpis: atomic current fit, new_page, and BlockTooLarge" {
+    let items: Vec<Kpi> = [
+        Kpi { label: "One", value: "1", tone: Tone.Neutral },
+        Kpi { label: "Two", value: "2", tone: Tone.Positive },
+    ]
+    let doc = ct_doc([Block.Kpis { title: "", items: items }])
+    let assets = ct_assets()
+    let _ = prepare_texts(doc, mut assets)
+    let ctx = layout_ctx(doc, assets)
+    let big = BlockSpace { current: 70000, fresh: 70000 }
+    let base = plan_kpis(0, doc, ctx, big, assets)?
+    let h = base.pieces[0].height
+    assert h > 0
+
+    let fit = BlockSpace { current: h, fresh: h }
+    let p_fit = plan_kpis(0, doc, ctx, fit, assets)?
+    assert !p_fit.new_page && p_fit.pieces.len() == 1 && p_fit.pieces[0].height == h
+    ct_check_plan(p_fit, ctx.content_w, fit.current, fit.fresh)
+
+    let moved = BlockSpace { current: h - 1, fresh: h }
+    let p_move = plan_kpis(0, doc, ctx, moved, assets)?
+    assert p_move.new_page && p_move.pieces.len() == 1 && p_move.pieces[0].height == h
+    ct_check_plan(p_move, ctx.content_w, moved.current, moved.fresh)
+
+    let too_small = BlockSpace { current: h - 1, fresh: h - 1 }
+    let got = try {
+        let _ = plan_kpis(0, doc, ctx, too_small, assets)?
+        0u64
+    } catch {
+        Error.BlockTooLarge { index } => index + 1u64,
+        _ => 0u64,
+    }
+    assert got == 1u64
+}
+
+// ── Callout ─────────────────────────────────────────────────────────────────
+
+test "callout: box, bar, padding, wrapped title/body, and optional title" {
+    let long_title = "Recommended plan for Comercio Sur with a longer heading that wraps inside the callout box across multiple lines for sure"
+    let long_body = "Save $ 125.000 per month with the proposed rates. This body copy is long enough to wrap across several lines inside the callout inner width so line leading and wrapping are exercised."
+    let doc = ct_doc_accent([
+        Block.Callout { title: long_title, body: long_body, tone: Tone.Positive },
+    ], TEAL)
+    let assets = ct_assets()
+    let _ = prepare_texts(doc, mut assets)
+    let ctx = layout_ctx(doc, assets)
+    let space = BlockSpace { current: 70000, fresh: 70000 }
+    let plan = plan_callout(0, doc, ctx, space, assets)?
+    assert !plan.new_page && plan.pieces.len() == 1
+    ct_check_plan(plan, ctx.content_w, space.current, space.fresh)
+    let ops = plan.pieces[0].ops
+    let box_h = plan.pieces[0].height
+    let inner_w = ctx.content_w - 300 - 2400
+    assert ct_find_rect(ops, ctx.content_w, box_h, GREEN.tint(8)) == .Some((0, 0))
+    assert ct_find_rect(ops, 300, box_h, GREEN) == .Some((0, 0))
+
+    let title_ops = 0u64
+    let body_ops = 0u64
+    let title_y: i64 = -1
+    let body_y: i64 = -1
+    for op in ops {
+        match op {
+            .Text { x, y, text, style, color } => {
+                if style == BLOCK_TITLE {
+                    assert x == 1500 && color == GREEN.readable()
+                    assert x + style.measure(text) <= 1500 + inner_w
+                    if title_y < 0 { title_y = y } else { assert y == title_y + title_ops.to_i64() * 1400 }
+                    assert y >= 1200
+                    title_ops = title_ops + 1
+                }
+                if style == CALLOUT_BODY {
+                    assert x == 1500 && color == INK
+                    assert x + style.measure(text) <= 1500 + inner_w
+                    if body_y < 0 { body_y = y } else { assert y == body_y + body_ops.to_i64() * 1300 }
+                    body_ops = body_ops + 1
+                }
+            },
+            _ => (),
+        }
+    }
+    assert title_ops > 1u64
+    assert body_ops > 1u64
+    assert title_y == 1200
+    assert body_y == 1200 + title_ops.to_i64() * 1400 + 600
+    assert box_h == 2400 + title_ops.to_i64() * 1400 + 600 + body_ops.to_i64() * 1300
+
+    // Optional title: no BLOCK_TITLE ops, body starts at top padding.
+    let doc2 = ct_doc([Block.Callout { title: "", body: "Body only", tone: Tone.Neutral }])
+    let assets2 = ct_assets()
+    let _ = prepare_texts(doc2, mut assets2)
+    let ctx2 = layout_ctx(doc2, assets2)
+    let plan2 = plan_callout(0, doc2, ctx2, space, assets2)?
+    let ops2 = plan2.pieces[0].ops
+    let box_h2 = plan2.pieces[0].height
+    assert box_h2 == 2400 + 1300
+    assert ct_find_rect(ops2, ctx2.content_w, box_h2, doc2.brand.color.tint(8)) == .Some((0, 0))
+    assert ct_find_rect(ops2, 300, box_h2, doc2.brand.color) == .Some((0, 0))
+    assert ct_find_text(ops2, "Body only") == .Some((1500, 1200, CALLOUT_BODY, INK))
+    let title_count = 0u64
+    for op in ops2 {
+        match op {
+            .Text { style, .. } => {
+                if style == BLOCK_TITLE { title_count = title_count + 1 }
+            },
+            _ => (),
+        }
+    }
+    assert title_count == 0u64
+}
+
+test "callout: all four tones use tone color tints, bars, and readable titles" {
+    let tones: Vec<Tone> = [Tone.Neutral, Tone.Positive, Tone.Negative, Tone.Warning]
+    for tone in tones {
+        let blocks: Vec<Block> = [
+            Block.Callout { title: "Heading", body: "Body", tone: tone },
+        ]
+        let doc = ct_doc_accent(blocks, TEAL)
+        let assets = ct_assets()
+        let _ = prepare_texts(doc, mut assets)
+        let ctx = layout_ctx(doc, assets)
+        let space = BlockSpace { current: 70000, fresh: 70000 }
+        let plan = plan_callout(0, doc, ctx, space, assets)?
+        let tc = tone_color(tone, TEAL)
+        let h = plan.pieces[0].height
+        let box_h = 2400 + 1400 + 600 + 1300
+        assert h == box_h
+        assert ct_find_rect(plan.pieces[0].ops, ctx.content_w, h, tc.tint(8)) == .Some((0, 0))
+        assert ct_find_rect(plan.pieces[0].ops, 300, h, tc) == .Some((0, 0))
+        assert ct_find_text(plan.pieces[0].ops, "Heading") == .Some((1500, 1200, BLOCK_TITLE, tc.readable()))
+        assert ct_find_text(plan.pieces[0].ops, "Body") == .Some((1500, 1200 + 1400 + 600, CALLOUT_BODY, INK))
+    }
+}
+
+test "callout: atomic current fit, new_page, and BlockTooLarge" {
+    let doc = ct_doc([Block.Callout { title: "", body: "Note", tone: Tone.Positive }])
+    let assets = ct_assets()
+    let _ = prepare_texts(doc, mut assets)
+    let ctx = layout_ctx(doc, assets)
+    let big = BlockSpace { current: 70000, fresh: 70000 }
+    let base = plan_callout(0, doc, ctx, big, assets)?
+    let h = base.pieces[0].height
+
+    let fit = BlockSpace { current: h, fresh: h }
+    let p_fit = plan_callout(0, doc, ctx, fit, assets)?
+    assert !p_fit.new_page && p_fit.pieces[0].height == h
+
+    let moved = BlockSpace { current: h - 1, fresh: h }
+    let p_move = plan_callout(0, doc, ctx, moved, assets)?
+    assert p_move.new_page && p_move.pieces[0].height == h
+
+    let too_small = BlockSpace { current: h - 1, fresh: h - 1 }
+    let got = try {
+        let _ = plan_callout(0, doc, ctx, too_small, assets)?
+        0u64
+    } catch {
+        Error.BlockTooLarge { index } => index + 1u64,
+        _ => 0u64,
+    }
+    assert got == 1u64
+}
+
+// ── Key-value ───────────────────────────────────────────────────────────────
+
+test "keyvalue: 1-3 columns, default 2, gaps, and incomplete last row" {
+    let cols = 1u64
+    while cols <= 3u64 {
+        let items: Vec<KeyValueItem> = [
+            KeyValueItem { key: "K1", value: "V1" },
+            KeyValueItem { key: "K2", value: "V2" },
+            KeyValueItem { key: "K3", value: "V3" },
+            KeyValueItem { key: "K4", value: "V4" },
+            KeyValueItem { key: "K5", value: "V5" },
+        ]
+        let doc = ct_doc([Block.KeyValue { title: "", columns: cols.to_u8(), items: items }])
+        let assets = ct_assets()
+        let _ = prepare_texts(doc, mut assets)
+        let ctx = layout_ctx(doc, assets)
+        let space = BlockSpace { current: 70000, fresh: 70000 }
+        let plan = plan_keyvalue(0, doc, ctx, space, assets)?
+        assert !plan.new_page && plan.pieces.len() == 1
+        ct_check_plan(plan, ctx.content_w, space.current, space.fresh)
+        let ops = plan.pieces[0].ops
+        let col_w = (ctx.content_w - (cols - 1).to_i64() * 1000) / cols.to_i64()
+        let row_h: i64 = 1100 + 1400
+        let key_ops = 0u64
+        let value_ops = 0u64
+        for op in ops {
+            match op {
+                .Text { style, .. } => {
+                    if style == KV_KEY { key_ops = key_ops + 1 }
+                    if style == KV_VALUE { value_ops = value_ops + 1 }
+                },
+                _ => (),
+            }
+        }
+        assert key_ops == 5u64 && value_ops == 5u64
+        for i in 0u64..5u64 {
+            let row = i / cols
+            let col = i % cols
+            let x = col.to_i64() * (col_w + 1000)
+            let y = row.to_i64() * (row_h + 800)
+            assert ct_find_text(ops, "K${i + 1}") == .Some((x, y, KV_KEY, GRAY))
+            assert ct_find_text(ops, "V${i + 1}") == .Some((x, y + 1100, KV_VALUE, INK))
+        }
+        // Incomplete last row leaves the remaining columns empty.
+        let last_row = 4u64 / cols
+        let used_cols = 5u64 - last_row * cols
+        let last_y = last_row.to_i64() * (row_h + 800)
+        if cols > 1u64 {
+            let stray = false
+            for op in ops {
+                match op {
+                    .Text { x, y, .. } => {
+                        if y == last_y && x >= used_cols.to_i64() * (col_w + 1000) { stray = true }
+                    },
+                    _ => (),
+                }
+            }
+            assert !stray
+        }
+        cols = cols + 1
+    }
+
+    // Default columns is 2 when omitted from JSON.
+    let json = r#"{"title":"Doc","blocks":[{"type":"keyvalue","items":[{"key":"A","value":"1"},{"key":"B","value":"2"}]}]}"#
+    let doc = parse_document(std.bytes.of_str(json))?
+    let assets = ct_assets()
+    let _ = prepare_texts(doc, mut assets)
+    let ctx = layout_ctx(doc, assets)
+    let plan = plan_keyvalue(0, doc, ctx, BlockSpace { current: 70000, fresh: 70000 }, assets)?
+    let col_w = (ctx.content_w - 1000) / 2
+    assert ct_find_text(plan.pieces[0].ops, "A") == .Some((0, 0, KV_KEY, GRAY))
+    assert ct_find_text(plan.pieces[0].ops, "B") == .Some((col_w + 1000, 0, KV_KEY, GRAY))
+}
+
+test "keyvalue: wrapped keys/values and row height driven by tallest cell" {
+    let items: Vec<KeyValueItem> = [
+        KeyValueItem { key: "Short", value: "Short value" },
+        KeyValueItem { key: "Prepared for Comercio Sur S.A. and an additional long suffix", value: "Value" },
+        KeyValueItem { key: "K", value: "V" },
+        KeyValueItem { key: "Row2", value: "A value long enough to wrap onto two lines here" },
+    ]
+    let doc = ct_doc([Block.KeyValue { title: "", columns: 3u8, items: items }])
+    let assets = ct_assets()
+    let _ = prepare_texts(doc, mut assets)
+    let ctx = layout_ctx(doc, assets)
+    let space = BlockSpace { current: 70000, fresh: 70000 }
+    let plan = plan_keyvalue(0, doc, ctx, space, assets)?
+    ct_check_plan(plan, ctx.content_w, space.current, space.fresh)
+    let ops = plan.pieces[0].ops
+    let col_w = (ctx.content_w - 2000) / 3
+    let col1_x = col_w + 1000
+    let col2_x = 2 * (col_w + 1000)
+
+    // Row 0: item 1's key wraps to 2 lines (2*1100 + 1400 = 3600).
+    assert ct_find_text(ops, "Short") == .Some((0, 0, KV_KEY, GRAY))
+    assert ct_find_text(ops, "Short value") == .Some((0, 1100, KV_VALUE, INK))
+    let wrapped_key_lines = 0u64
+    for op in ops {
+        match op {
+            .Text { x, y, style, .. } => {
+                if style == KV_KEY && x == col1_x && y < 3600 {
+                    wrapped_key_lines = wrapped_key_lines + 1
+                }
+            },
+            _ => (),
+        }
+    }
+    assert wrapped_key_lines == 2u64
+    // Value starts after the wrapped key's 2 lines (2*1100 = 2200).
+    assert ct_find_text(ops, "Value") == .Some((col1_x, 2200, KV_VALUE, INK))
+    assert ct_find_text(ops, "K") == .Some((col2_x, 0, KV_KEY, GRAY))
+    assert ct_find_text(ops, "V") == .Some((col2_x, 1100, KV_VALUE, INK))
+
+    // Row 1 starts after row 0 height 3600 + 8pt row gap; its value wraps to
+    // 2 lines -> row height 1100 + 2*1400 = 3900; total piece height 8300.
+    let row1_y: i64 = 3600 + 800
+    assert ct_find_text(ops, "Row2") == .Some((0, row1_y, KV_KEY, GRAY))
+    let wrapped_value_lines = 0u64
+    for op in ops {
+        match op {
+            .Text { x, y, style, .. } => {
+                if style == KV_VALUE && x == 0 && y >= row1_y + 1100 {
+                    wrapped_value_lines = wrapped_value_lines + 1
+                }
+            },
+            _ => (),
+        }
+    }
+    assert wrapped_value_lines == 2u64
+    assert plan.pieces[0].height == 3600 + 800 + 3900
+}
+
+test "keyvalue: rows split across pieces, title only once, pages and new_page" {
+    let items: Vec<KeyValueItem> = [
+        KeyValueItem { key: "K1", value: "V1" },
+        KeyValueItem { key: "K2", value: "V2" },
+        KeyValueItem { key: "K3", value: "V3" },
+        KeyValueItem { key: "K4", value: "V4" },
+        KeyValueItem { key: "K5", value: "V5" },
+        KeyValueItem { key: "K6", value: "V6" },
+        KeyValueItem { key: "K7", value: "V7" },
+        KeyValueItem { key: "K8", value: "V8" },
+        KeyValueItem { key: "K9", value: "V9" },
+        KeyValueItem { key: "K10", value: "V10" },
+        KeyValueItem { key: "K11", value: "V11" },
+        KeyValueItem { key: "K12", value: "V12" },
+    ]
+    let doc = ct_doc([Block.KeyValue { title: "Details", columns: 2u8, items: items }])
+    let assets = ct_assets()
+    let _ = prepare_texts(doc, mut assets)
+    let ctx = layout_ctx(doc, assets)
+
+    // Title 1700 + row 2500 = 4200 fits current 5000; 1 row on piece 0.
+    // Fresh 10000: continuation pieces hold 3 rows (9100) then 2 rows (5800).
+    let space = BlockSpace { current: 5000, fresh: 10000 }
+    let plan = plan_keyvalue(0, doc, ctx, space, assets)?
+    assert !plan.new_page
+    assert plan.pieces.len() == 3
+    assert plan.pieces[0].height == 4200
+    assert plan.pieces[1].height == 9100
+    assert plan.pieces[2].height == 5800
+    ct_check_plan(plan, ctx.content_w, space.current, space.fresh)
+    let title_ops = 0u64
+    for k in 0u64..plan.pieces.len() {
+        for op in plan.pieces[k].ops {
+            match op {
+                .Text { style, .. } => {
+                    if style == BLOCK_TITLE {
+                        title_ops = title_ops + 1
+                        assert k == 0u64
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    assert title_ops == 1u64
+    // Piece 0: row 0 (K1,K2); piece 1: rows 1-3 (K3..K8); piece 2: rows 4-5 (K9..K12).
+    assert ct_find_text(plan.pieces[0].ops, "K1").is_some()
+    assert ct_find_text(plan.pieces[0].ops, "K2").is_some()
+    assert ct_find_text(plan.pieces[0].ops, "K3").is_none()
+    assert ct_find_text(plan.pieces[1].ops, "K3").is_some()
+    assert ct_find_text(plan.pieces[1].ops, "K8").is_some()
+    assert ct_find_text(plan.pieces[1].ops, "K9").is_none()
+    assert ct_find_text(plan.pieces[2].ops, "K9").is_some()
+    assert ct_find_text(plan.pieces[2].ops, "K12").is_some()
+    assert ct_find_text(plan.pieces[0].ops, "K1") == .Some((0, 1700, KV_KEY, GRAY))
+    assert ct_find_text(plan.pieces[1].ops, "K3") == .Some((0, 0, KV_KEY, GRAY))
+    assert ct_find_text(plan.pieces[2].ops, "K9") == .Some((0, 0, KV_KEY, GRAY))
+
+    // Too little current room: new_page = true, piece 0 uses fresh capacity
+    // (title + 2 rows = 1700 + 2500 + 800 + 2500 = 7500).
+    let moved = BlockSpace { current: 1000, fresh: 10000 }
+    let plan2 = plan_keyvalue(0, doc, ctx, moved, assets)?
+    assert plan2.new_page
+    assert plan2.pieces.len() == 3
+    assert plan2.pieces[0].height == 7500
+    assert plan2.pieces[1].height == 9100
+    assert plan2.pieces[2].height == 2500
+    ct_check_plan(plan2, ctx.content_w, moved.current, moved.fresh)
+    let title_ops2 = 0u64
+    for k in 0u64..plan2.pieces.len() {
+        for op in plan2.pieces[k].ops {
+            match op {
+                .Text { style, .. } => {
+                    if style == BLOCK_TITLE { title_ops2 = title_ops2 + 1 }
+                },
+                _ => (),
+            }
+        }
+    }
+    assert title_ops2 == 1u64
+}
+
+test "keyvalue: empty value and BlockTooLarge rules" {
+    let items: Vec<KeyValueItem> = [KeyValueItem { key: "Only key", value: "" }]
+    let doc = ct_doc([Block.KeyValue { title: "", columns: 1u8, items: items }])
+    let assets = ct_assets()
+    let _ = prepare_texts(doc, mut assets)
+    let ctx = layout_ctx(doc, assets)
+    let space = BlockSpace { current: 70000, fresh: 70000 }
+    let plan = plan_keyvalue(0, doc, ctx, space, assets)?
+    assert plan.pieces[0].height == 1100
+    let ops = plan.pieces[0].ops
+    assert ops.len() == 1
+    assert ct_find_text(ops, "Only key") == .Some((0, 0, KV_KEY, GRAY))
+    let value_ops = 0u64
+    for op in ops {
+        match op {
+            .Text { style, .. } => {
+                if style == KV_VALUE { value_ops = value_ops + 1 }
+            },
+            _ => (),
+        }
+    }
+    assert value_ops == 0u64
+
+    // Title + first row must fit a fresh page (4200), even when a row alone fits.
+    let item: Vec<KeyValueItem> = [KeyValueItem { key: "K", value: "V" }]
+    let doc_title = ct_doc([Block.KeyValue { title: "T", columns: 1u8, items: item.clone() }])
+    let assets_title = ct_assets()
+    let _ = prepare_texts(doc_title, mut assets_title)
+    let ctx_title = layout_ctx(doc_title, assets_title)
+    let got_title = try {
+        let _ = plan_keyvalue(0, doc_title, ctx_title, BlockSpace { current: 100, fresh: 3600 }, assets_title)?
+        0u64
+    } catch {
+        Error.BlockTooLarge { index } => index + 1u64,
+        _ => 0u64,
+    }
+    assert got_title == 1u64
+    let fits_title = plan_keyvalue(0, doc_title, ctx_title, BlockSpace { current: 100, fresh: 4200 }, assets_title)?
+    assert fits_title.new_page && fits_title.pieces[0].height == 4200
+
+    // A later row taller than a fresh page fails with BlockTooLarge.
+    let b = std.bytes.Bytes.new()
+    for _ in 0u64..80u64 { b.push_str("abcdefghij") }
+    let long_value = b.to_str()?
+    let two_items: Vec<KeyValueItem> = [
+        KeyValueItem { key: "first", value: "v" },
+        KeyValueItem { key: "second", value: long_value },
+    ]
+    let doc_big = ct_doc([Block.KeyValue { title: "", columns: 1u8, items: two_items }])
+    let assets_big = ct_assets()
+    let _ = prepare_texts(doc_big, mut assets_big)
+    let ctx_big = layout_ctx(doc_big, assets_big)
+    let got_row = try {
+        let _ = plan_keyvalue(0, doc_big, ctx_big, BlockSpace { current: 3000, fresh: 3000 }, assets_big)?
+        0u64
+    } catch {
+        Error.BlockTooLarge { index } => index + 1u64,
+        _ => 0u64,
+    }
+    assert got_row == 1u64
+}
+
+// ── Flow integration and determinism ───────────────────────────────────────
+
+test "flow: cards blocks place with gaps and stay inside page bounds" {
+    let json = r#"{"title":"Doc","blocks":[{"type":"kpis","items":[{"label":"A","value":"1"}]},{"type":"callout","body":"Note","tone":"warning"},{"type":"keyvalue","title":"Info","items":[{"key":"K","value":"V"}]}]}"#
+    let doc = parse_document(std.bytes.of_str(json))?
+    let assets = ct_assets()
+    let (pages, count, lost) = flow_document(doc, mut assets)?
+    assert count == 1u64 && lost == 0u64
+    let ops = pages[0].ops
+    let top = MARGIN + TITLE.size + HEAD_RULE_GAP + HEAD_RULE_H + HEAD_RULE_AFTER
+    assert ct_find_rect(ops, 52300, 6100, doc.brand.color.tint(8)) == .Some((MARGIN, top))
+    let callout_y = top + 6100 + BLOCK_GAP
+    assert ct_find_rect(ops, 52300, 3700, AMBER.tint(8)) == .Some((MARGIN, callout_y))
+    let kv_y = callout_y + 3700 + BLOCK_GAP
+    assert ct_find_text(ops, "Info") == .Some((MARGIN, kv_y, BLOCK_TITLE, doc.brand.color.readable()))
+    assert ct_find_text(ops, "K") == .Some((MARGIN, kv_y + 1700, KV_KEY, GRAY))
+    assert ct_find_text(ops, "V") == .Some((MARGIN, kv_y + 1700 + 1100, KV_VALUE, INK))
+    ct_check_page_bounds(pages, 59500, 84200)
+}
+
+test "flow: kpis atomically move to a fresh continuation page" {
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..47u64 {
+        b.push_str("Line $i\n")
+    }
+    let text = b.to_str()?
+    let kpi_items: Vec<Kpi> = [Kpi { label: "A", value: "1", tone: Tone.Neutral }]
+    let blocks: Vec<Block> = [
+        Block.Text { title: "", text: text },
+        Block.Kpis { title: "", items: kpi_items },
+        Block.Callout { title: "", body: "Note", tone: Tone.Positive },
+    ]
+    let doc = ct_doc(blocks)
+    let assets = ct_assets()
+    let (pages, count, _) = flow_document(doc, mut assets)?
+    assert count == 2u64
+    ct_check_page_bounds(pages, 59500, 84200)
+    // KPI block moved to page 2, at the continuation content top.
+    let top = continuation_content_top()
+    assert ct_find_rect(pages[1].ops, 52300, 6100, doc.brand.color.tint(8)) == .Some((MARGIN, top))
+    let callout_y = top + 6100 + BLOCK_GAP
+    assert ct_find_rect(pages[1].ops, 52300, 3700, GREEN.tint(8)) == .Some((MARGIN, callout_y))
+    // Nothing from the blocks on page 1.
+    assert ct_find_rect(pages[0].ops, 52300, 6100, doc.brand.color.tint(8)) == .None
+    assert ct_find_rect(pages[0].ops, 52300, 3700, GREEN.tint(8)) == .None
+    // Running header title on page 2.
+    assert ct_find_text(pages[1].ops, "Doc") == .Some((MARGIN, MARGIN, RUNNING, doc.brand.color.readable()))
+}
+
+test "flow: keyvalue rows paginate between rows across pages" {
+    let items: Vec<KeyValueItem> = []
+    let i = 0u64
+    while i < 60u64 {
+        let kb = std.bytes.Bytes.new()
+        kb.push_str("K")
+        kb.push_u64(i)
+        let key = kb.to_str()?
+        let vb = std.bytes.Bytes.new()
+        vb.push_str("V")
+        vb.push_u64(i)
+        let value = vb.to_str()?
+        items.push(KeyValueItem { key: key, value: value })
+        i = i + 1
+    }
+    let doc = ct_doc([Block.KeyValue { title: "Grid", columns: 2u8, items: items }])
+    let assets = ct_assets()
+    let (pages, count, _) = flow_document(doc, mut assets)?
+    // Page 1: title + 20 rows (40 items); page 2: 10 rows (20 items).
+    assert count == 2u64 && pages.len() == 2
+    ct_check_page_bounds(pages, 59500, 84200)
+    let top = MARGIN + TITLE.size + HEAD_RULE_GAP + HEAD_RULE_H + HEAD_RULE_AFTER
+    assert ct_find_text(pages[0].ops, "Grid") == .Some((MARGIN, top, BLOCK_TITLE, doc.brand.color.readable()))
+    assert ct_find_text(pages[1].ops, "Grid") == .None
+    let page0_keys = 0u64
+    for op in pages[0].ops {
+        match op {
+            .Text { y, style, .. } => {
+                if style == KV_KEY && y < content_bottom(84200) { page0_keys = page0_keys + 1 }
+            },
+            _ => (),
+        }
+    }
+    let page1_keys = 0u64
+    for op in pages[1].ops {
+        match op {
+            .Text { y, style, .. } => {
+                if style == KV_KEY && y < content_bottom(84200) { page1_keys = page1_keys + 1 }
+            },
+            _ => (),
+        }
+    }
+    assert page0_keys == 40u64 && page1_keys == 20u64
+    assert ct_find_text(pages[0].ops, "K39").is_some()
+    assert ct_find_text(pages[1].ops, "K40").is_some()
+    assert ct_find_text(pages[1].ops, "K40") == .Some((MARGIN, continuation_content_top(), KV_KEY, GRAY))
+    assert ct_find_text(pages[1].ops, "K59").is_some()
+    assert ct_find_text(pages[1].ops, "Doc") == .Some((MARGIN, MARGIN, RUNNING, doc.brand.color.readable()))
+}
+
+test "plans are deterministic across repeated calls" {
+    let kpi_items: Vec<Kpi> = [
+        Kpi { label: "Label with wrapping text that is quite long for a card", value: "123", tone: Tone.Positive },
+        Kpi { label: "B", value: "456", tone: Tone.Neutral },
+    ]
+    let kv_items: Vec<KeyValueItem> = [
+        KeyValueItem { key: "Key", value: "Value" },
+        KeyValueItem { key: "Another key", value: "Another value" },
+    ]
+    let blocks: Vec<Block> = [
+        Block.Kpis { title: "KPIs", items: kpi_items },
+        Block.Callout { title: "Callout", body: "Body text", tone: Tone.Negative },
+        Block.KeyValue { title: "Grid", columns: 2u8, items: kv_items },
+    ]
+    let doc = ct_doc(blocks)
+    let assets = ct_assets()
+    let _ = prepare_texts(doc, mut assets)
+    let ctx = layout_ctx(doc, assets)
+    let space = BlockSpace { current: 70000, fresh: 70000 }
+
+    let k1 = plan_kpis(0, doc, ctx, space, assets)?
+    let k2 = plan_kpis(0, doc, ctx, space, assets)?
+    assert ct_same_plan(k1, k2)
+    let c1 = plan_callout(1, doc, ctx, space, assets)?
+    let c2 = plan_callout(1, doc, ctx, space, assets)?
+    assert ct_same_plan(c1, c2)
+    let v1 = plan_keyvalue(2, doc, ctx, space, assets)?
+    let v2 = plan_keyvalue(2, doc, ctx, space, assets)?
+    assert ct_same_plan(v1, v2)
+}
