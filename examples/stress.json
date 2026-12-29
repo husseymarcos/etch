@@ -1,0 +1,416 @@
+{
+  "title": "Stress Test Document",
+  "subtitle": "Complex layouts, pagination edge cases, and long tables",
+  "brand": {
+    "color": "#0e7490"
+  },
+  "page": {
+    "size": "a4",
+    "landscape": false
+  },
+  "footer": {
+    "text": "Etch Studio · Stress example",
+    "audit": "Asset-free example: no logo or image files needed",
+    "page_numbers": true
+  },
+  "blocks": [
+    {
+      "type": "text",
+      "title": "Overview",
+      "text": "This example packs the layout cases that usually break simple renderers into one asset-free document: long wrapping paragraphs, a full KPI row, a callout, a three-column key-value grid, and a signed badge table whose rows paginate with repeated headers. Amounts are shown in USD before withholding and settle on the 15th of the following month.\n\nRows marked Pending are awaiting merchant settlement confirmation; Review rows are held until the partner completes the onboarding checklist. Longer merchant names wrap onto a second line inside the table, and the final text block lands wherever the table leaves it."
+    },
+    {
+      "type": "kpis",
+      "title": "March totals",
+      "items": [
+        {
+          "label": "Commission earned",
+          "value": "$ 284.120",
+          "tone": "neutral"
+        },
+        {
+          "label": "Change vs February",
+          "value": "+ $ 18.430",
+          "tone": "positive"
+        },
+        {
+          "label": "Held in review",
+          "value": "$ 9.210",
+          "tone": "warning"
+        },
+        {
+          "label": "Chargebacks",
+          "value": "-$ 1.140",
+          "tone": "negative"
+        }
+      ]
+    },
+    {
+      "type": "callout",
+      "title": "Settlement note",
+      "body": "The April payout covers March settlements only. Review rows move to Paid after the onboarding checklist closes; amounts held past 31 March roll into the May statement with the same reference numbers, so partners can reconcile both statements line by line without a separate export.",
+      "tone": "warning"
+    },
+    {
+      "type": "keyvalue",
+      "title": "Partner details",
+      "columns": 3,
+      "items": [
+        {
+          "key": "Partner",
+          "value": "Luciano Ferreyra"
+        },
+        {
+          "key": "Tier",
+          "value": "Gold (1.25%)"
+        },
+        {
+          "key": "Period",
+          "value": "1-31 March 2026"
+        },
+        {
+          "key": "Settlement date",
+          "value": "15 April 2026"
+        },
+        {
+          "key": "Statement",
+          "value": "PS-2026-03"
+        },
+        {
+          "key": "Channel",
+          "value": "Partner-originated card payments"
+        },
+        {
+          "key": "Withholding",
+          "value": "None (partner gross)"
+        },
+        {
+          "key": "Contact",
+          "value": "partners@example.com"
+        },
+        {
+          "key": "Notes",
+          "value": "Two merchants changed legal names during March; both keep their previous statement references."
+        }
+      ]
+    },
+    {
+      "type": "table",
+      "title": "Commission detail",
+      "columns": [
+        "Date",
+        "Merchant",
+        "Plan",
+        "Commission",
+        "Change",
+        "Status"
+      ],
+      "rows": [
+        [
+          "2026-03-01",
+          "Harbor & Pine Coffee",
+          "Starter",
+          "-$ 800",
+          "-15.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-02",
+          "Bluebird Hardware",
+          "Growth",
+          "+$ 937",
+          "-8.0%",
+          "Pending"
+        ],
+        [
+          "2026-03-03",
+          "Old Mill Bakery",
+          "Scale",
+          "+$ 1,074",
+          "-1.0%",
+          "Review"
+        ],
+        [
+          "2026-03-04",
+          "Lantern Books",
+          "Starter",
+          "-$ 1,211",
+          "+6.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-05",
+          "Quayside Fish Market",
+          "Growth",
+          "+$ 1,348",
+          "+13.0%",
+          "Pending"
+        ],
+        [
+          "2026-03-06",
+          "Atlas Bike Repair",
+          "Scale",
+          "+$ 1,485",
+          "-10.0%",
+          "Review"
+        ],
+        [
+          "2026-03-07",
+          "Marlowe Garden Supply",
+          "Starter",
+          "-$ 1,622",
+          "-3.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-08",
+          "Cedar and Salt Kitchen — waterfront café",
+          "Growth",
+          "+$ 1,759",
+          "+4.0%",
+          "Pending"
+        ],
+        [
+          "2026-03-09",
+          "Harbor & Pine Coffee",
+          "Scale",
+          "+$ 1,896",
+          "+11.0%",
+          "Review"
+        ],
+        [
+          "2026-03-10",
+          "Bluebird Hardware",
+          "Starter",
+          "-$ 2,033",
+          "-12.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-11",
+          "Old Mill Bakery",
+          "Growth",
+          "+$ 2,170",
+          "-5.0%",
+          "Pending"
+        ],
+        [
+          "2026-03-12",
+          "Lantern Books",
+          "Scale",
+          "+$ 2,307",
+          "+2.0%",
+          "Review"
+        ],
+        [
+          "2026-03-13",
+          "Quayside Fish Market",
+          "Starter",
+          "-$ 2,444",
+          "+9.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-14",
+          "Atlas Bike Repair",
+          "Growth",
+          "+$ 2,581",
+          "-14.0%",
+          "Pending"
+        ],
+        [
+          "2026-03-15",
+          "Marlowe Garden Supply",
+          "Scale",
+          "+$ 2,718",
+          "-7.0%",
+          "Review"
+        ],
+        [
+          "2026-03-16",
+          "Cedar and Salt Kitchen — waterfront café",
+          "Starter",
+          "-$ 2,855",
+          "+0.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-17",
+          "Harbor & Pine Coffee",
+          "Growth",
+          "+$ 2,992",
+          "+7.0%",
+          "Pending"
+        ],
+        [
+          "2026-03-18",
+          "Bluebird Hardware",
+          "Scale",
+          "+$ 3,129",
+          "+14.0%",
+          "Review"
+        ],
+        [
+          "2026-03-19",
+          "Old Mill Bakery",
+          "Starter",
+          "-$ 3,266",
+          "-9.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-20",
+          "Lantern Books",
+          "Growth",
+          "+$ 3,403",
+          "-2.0%",
+          "Pending"
+        ],
+        [
+          "2026-03-21",
+          "Quayside Fish Market",
+          "Scale",
+          "+$ 3,540",
+          "+5.0%",
+          "Review"
+        ],
+        [
+          "2026-03-22",
+          "Atlas Bike Repair",
+          "Starter",
+          "-$ 3,677",
+          "+12.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-23",
+          "Marlowe Garden Supply",
+          "Growth",
+          "+$ 3,814",
+          "-11.0%",
+          "Pending"
+        ],
+        [
+          "2026-03-24",
+          "Cedar and Salt Kitchen — waterfront café",
+          "Scale",
+          "+$ 3,951",
+          "-4.0%",
+          "Review"
+        ],
+        [
+          "2026-03-25",
+          "Harbor & Pine Coffee",
+          "Starter",
+          "-$ 4,088",
+          "+3.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-26",
+          "Bluebird Hardware",
+          "Growth",
+          "+$ 4,225",
+          "+10.0%",
+          "Pending"
+        ],
+        [
+          "2026-03-27",
+          "Old Mill Bakery",
+          "Scale",
+          "+$ 4,362",
+          "-13.0%",
+          "Review"
+        ],
+        [
+          "2026-03-28",
+          "Lantern Books",
+          "Starter",
+          "-$ 4,499",
+          "-6.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-01",
+          "Quayside Fish Market",
+          "Growth",
+          "+$ 4,636",
+          "+1.0%",
+          "Pending"
+        ],
+        [
+          "2026-03-02",
+          "Atlas Bike Repair",
+          "Scale",
+          "+$ 4,773",
+          "+8.0%",
+          "Review"
+        ],
+        [
+          "2026-03-03",
+          "Marlowe Garden Supply",
+          "Starter",
+          "-$ 4,910",
+          "-15.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-04",
+          "Cedar and Salt Kitchen — waterfront café",
+          "Growth",
+          "+$ 5,047",
+          "-8.0%",
+          "Pending"
+        ],
+        [
+          "2026-03-05",
+          "Harbor & Pine Coffee",
+          "Scale",
+          "+$ 5,184",
+          "-1.0%",
+          "Review"
+        ],
+        [
+          "2026-03-06",
+          "Bluebird Hardware",
+          "Starter",
+          "-$ 5,321",
+          "+6.0%",
+          "Paid"
+        ],
+        [
+          "2026-03-07",
+          "Old Mill Bakery",
+          "Growth",
+          "+$ 5,458",
+          "+13.0%",
+          "Pending"
+        ],
+        [
+          "2026-03-08",
+          "Lantern Books",
+          "Scale",
+          "+$ 5,595",
+          "-10.0%",
+          "Review"
+        ]
+      ],
+      "signed": [
+        "Commission",
+        "Change"
+      ],
+      "badges": {
+        "Status": {
+          "Paid": "green",
+          "Pending": "amber",
+          "Review": "red"
+        }
+      }
+    },
+    {
+      "type": "text",
+      "title": "Next steps",
+      "text": "Please confirm the Review rows by 10 April so they can join the April payout. Questions on any line can reference the statement number PS-2026-03 and the merchant name exactly as printed above."
+    }
+  ]
+}

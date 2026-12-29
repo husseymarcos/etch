@@ -35,11 +35,13 @@ pub fn plan_block(index: u64, doc: Document, ctx: LayoutCtx, space: BlockSpace, 
 /// `BODY_LEADING` line height. Forced `\n` breaks come from `TextStyle.wrap`;
 /// blank lines remain as empty spans and consume one `BODY_LEADING` gap.
 ///
-/// Pagination: piece 0 fits the current page when at least the title plus one
-/// body line (or one body line without a title) fits; otherwise `new_page` is
-/// true and piece 0 fits the fresh continuation capacity. Each later piece
-/// starts at content top on a fresh continuation page and holds as many lines
-/// as fit `space.fresh`.
+/// Pagination: piece 0 fits the current page when at least the title plus
+/// two body lines fit (one body line for a single-line block), so a split
+/// never strands the title with a lone line (orphan control); otherwise
+/// `new_page` is true and piece 0 fits the fresh continuation capacity.
+/// Each later piece starts at content top on a fresh continuation page and
+/// holds as many lines as fit `space.fresh`, except that a final piece of
+/// one line borrows a line from its neighbour (widow control).
 pub fn plan_text(title: str, text: str, ctx: LayoutCtx, space: BlockSpace) -> BlockPlan {
     let (title_h, title_ops) = plan_block_title(title, ctx, TEXT_TITLE_GAP)
     let body = ctx.print(text)
@@ -47,17 +49,40 @@ pub fn plan_text(title: str, text: str, ctx: LayoutCtx, space: BlockSpace) -> Bl
     BODY.wrap(body, BODY.em(ctx.content_w), 0, ALL_LINES, mut spans)
     let total_lines = spans.len()
 
-    let min_h = if total_lines > 0 { title_h + BODY_LEADING } else { title_h }
+    let first_min_lines = if total_lines >= 2u64 { 2u64 } else { total_lines }
+    let min_h = title_h + first_min_lines.to_i64() * BODY_LEADING
     let new_page = min_h > space.current
     let first_cap = if new_page { space.fresh } else { space.current }
 
     let avail = first_cap - title_h
-    let first_lines = if avail <= 0 { 0u64 } else { (avail / BODY_LEADING).to_u64() }
-    if first_lines > total_lines { first_lines = total_lines }
+    let first_lines0 = if avail <= 0 { 0u64 } else { (avail / BODY_LEADING).to_u64() }
+    let first_lines = if first_lines0 > total_lines { total_lines } else { first_lines0 }
 
+    let per_fresh0 = (space.fresh / BODY_LEADING).to_u64()
+    let per_fresh = if per_fresh0 == 0 { 1u64 } else { per_fresh0 }
+
+    // Lines per piece: piece 0 (with the title), then full fresh pages.
+    let counts: Vec<u64> = [first_lines]
+    let rem = total_lines - first_lines
+    while rem > 0 {
+        let c = if rem < per_fresh { rem } else { per_fresh }
+        counts.push(c)
+        rem = rem - c
+    }
+    // Widow control: move one line into a single-line final piece from the
+    // piece before it, when that piece keeps at least two lines.
+    if total_lines > 1u64 && counts.len() > 1u64 && counts[counts.len() - 1] == 1u64 {
+        let prev = counts.len() - 2
+        if counts[prev] >= 2u64 {
+            counts[prev] = counts[prev] - 1
+            counts[counts.len() - 1] = 2u64
+        }
+    }
+
+    let first_count = counts[0]
     let ops0: Vec<Op> = []
     for op in move title_ops { ops0.push(op) }
-    for i in 0u64..first_lines {
+    for i in 0u64..first_count {
         let span = spans[i]
         if span.a < span.b {
             ops0.push(Op.Text {
@@ -69,17 +94,10 @@ pub fn plan_text(title: str, text: str, ctx: LayoutCtx, space: BlockSpace) -> Bl
             })
         }
     }
-    let h0 = title_h + first_lines.to_i64() * BODY_LEADING
+    let h0 = title_h + first_count.to_i64() * BODY_LEADING
 
-    let per_fresh = (space.fresh / BODY_LEADING).to_u64()
-    let per_fresh = if per_fresh == 0 { 1u64 } else { per_fresh }
-    let extra = if total_lines > first_lines {
-        (total_lines - first_lines + per_fresh - 1) / per_fresh
-    } else {
-        0u64
-    }
-    let has_first = h0 > 0 || ops0.len() > 0 || !title.is_empty()
-    let piece_count = (if has_first { 1u64 } else { 0u64 }) + extra
+    let has_first = first_count > 0u64 || title_h > 0i64 || !title.is_empty()
+    let piece_count = (if has_first { 1u64 } else { 0u64 }) + (counts.len() - 1)
     let pieces: Vec<BlockPiece> = std.Vec.filled<BlockPiece>(piece_count, BlockPiece { height: 0i64, ops: [] })
     let pi = 0u64
     if has_first {
@@ -87,13 +105,13 @@ pub fn plan_text(title: str, text: str, ctx: LayoutCtx, space: BlockSpace) -> Bl
         pi = pi + 1
     }
 
-    let next_line = first_lines
-    while next_line < total_lines {
-        let count = total_lines - next_line
-        if count > per_fresh { count = per_fresh }
+    let line_at = first_count
+    let k = 1u64
+    while k < counts.len() {
+        let count = counts[k]
         let ops: Vec<Op> = Vec.with_capacity(count)
         for j in 0u64..count {
-            let span = spans[next_line + j]
+            let span = spans[line_at + j]
             if span.a < span.b {
                 ops.push(Op.Text {
                     x: 0,
@@ -107,7 +125,8 @@ pub fn plan_text(title: str, text: str, ctx: LayoutCtx, space: BlockSpace) -> Bl
         let h = count.to_i64() * BODY_LEADING
         pieces[pi] = BlockPiece { height: h, ops: move ops }
         pi = pi + 1
-        next_line = next_line + count
+        line_at = line_at + count
+        k = k + 1
     }
 
     BlockPlan { new_page: new_page, pieces: move pieces }

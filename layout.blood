@@ -411,8 +411,18 @@ priv fn push_text(mut arena: Vec<u8>, mut spans: Vec<(u64, u64)>, mut widths: Ve
     idx
 }
 
+/// Printed text with line breaks flattened to spaces, for single-line
+/// chrome (running header, footers): byte 10 has zero width in the fonts
+/// and no glyph, so it must never reach a text op.
+priv fn flattened(t: Printed) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(t.bytes.len())
+    for c in t.bytes { out.push(if c == 10u8 { 32u8 } else { c }) }
+    out
+}
+
 priv fn push_fitted_draft(mut ops: Vec<DraftOp>, mut arena: Vec<u8>, mut spans: Vec<(u64, u64)>, mut widths: Vec<i64>, t: Printed, style: TextStyle, color: Color, x: i64, y: i64, max: i64, dots: Printed) {
-    let fit = fit_line(t, style, max, dots)
+    let flat = flattened(t)
+    let fit = fit_line(Printed { bytes: flat.view_of() }, style, max, dots)
     if fit.head.bytes.len() > 0 {
         let idx = push_text(mut arena, mut spans, mut widths, fit.head, fit.w)
         ops.push(DraftOp.Text { x: x, y: y, bytes_index: idx, style: style, color: color })
@@ -443,6 +453,40 @@ priv fn logo_box(assets: Assets) -> (bool, u64, i64, i64) {
     }
 }
 
+/// Pushes up to `cap` wrapped lines of `printed` starting at x=MARGIN,
+/// y=`y0`. When more lines follow, the last shown line ends with `dots`.
+/// Returns (next y cursor, bottom edge of the last shown line, lines shown).
+priv fn push_header_lines(printed: Printed, dots: Printed, style: TextStyle, leading: i64, color: Color, width: i64, cap: u64, y0: i64, mut ops: Vec<DraftOp>, mut arena: Vec<u8>, mut staged: Vec<(u64, u64)>, mut widths: Vec<i64>) -> (i64, i64, u64) {
+    let spans: Vec<Span> = []
+    style.wrap(printed, style.em(width), 0, ALL_LINES, mut spans)
+    let shown = if spans.len() < cap { spans.len() } else { cap }
+    let truncated = spans.len() > shown
+    let y = y0
+    let bottom = y0
+    for i in 0u64..shown {
+        let span = spans[i]
+        if span.a < span.b {
+            let line = printed.line(span)
+            if truncated && i == shown - 1u64 {
+                let dots_w = style.measure(dots)
+                let fit = fit_line(line, style, width - dots_w, dots)
+                if fit.head.bytes.len() > 0 {
+                    let idx = push_text(mut arena, mut staged, mut widths, fit.head, fit.w)
+                    ops.push(DraftOp.Text { x: MARGIN, y: y, bytes_index: idx, style: style, color: color })
+                }
+                let idx = push_text(mut arena, mut staged, mut widths, dots, dots_w)
+                ops.push(DraftOp.Text { x: MARGIN + fit.w, y: y, bytes_index: idx, style: style, color: color })
+            } else {
+                let idx = push_text(mut arena, mut staged, mut widths, line, style.measure(line))
+                ops.push(DraftOp.Text { x: MARGIN, y: y, bytes_index: idx, style: style, color: color })
+            }
+        }
+        bottom = y + style.size
+        y = y + leading
+    }
+    (y, bottom, shown)
+}
+
 priv fn first_header(doc: Document, ctx: LayoutCtx, assets: Assets, mut arena: Vec<u8>, mut staged: Vec<(u64, u64)>, mut widths: Vec<i64>) -> (Vec<DraftOp>, i64) {
     let (has_logo, logo_idx, logo_w, logo_h) = logo_box(assets)
     let width = ctx.content_w
@@ -451,35 +495,26 @@ priv fn first_header(doc: Document, ctx: LayoutCtx, assets: Assets, mut arena: V
         if width < 1000 { width = 1000 }
     }
     let ops: Vec<DraftOp> = []
+    // The header must leave the accent rule inside the content area, so
+    // overlong titles/subtitles truncate with "..." (the full title stays
+    // in the PDF metadata). The title gets room first.
+    let max_text_h = ctx.content_bottom - MARGIN - HEAD_RULE_GAP - HEAD_RULE_H - HEAD_RULE_AFTER
+    let dots = ctx.print("...")
     let y = MARGIN
     let bottom = MARGIN
     if !doc.title.is_empty() {
-        let printed = ctx.print(doc.title)
-        let spans: Vec<Span> = []
-        TITLE.wrap(printed, TITLE.em(width), 0, ALL_LINES, mut spans)
-        for span in spans {
-            let line = printed.line(span)
-            if span.a < span.b {
-                let idx = push_text(mut arena, mut staged, mut widths, line, TITLE.measure(line))
-                ops.push(DraftOp.Text { x: MARGIN, y: y, bytes_index: idx, style: TITLE, color: ctx.accent.readable() })
-            }
-            bottom = y + TITLE.size
-            y = y + TITLE_LEADING
-        }
+        let cap_t = if max_text_h < TITLE.size { 0u64 } else { ((max_text_h - TITLE.size) / TITLE_LEADING + 1).to_u64() }
+        let (next_y, next_bottom, _) = push_header_lines(ctx.print(doc.title), dots, TITLE, TITLE_LEADING, ctx.accent.readable(), width, cap_t, y, mut ops, mut arena, mut staged, mut widths)
+        y = next_y
+        bottom = next_bottom
     }
     if !doc.subtitle.is_empty() {
-        let printed = ctx.print(doc.subtitle)
-        let spans: Vec<Span> = []
-        SUBTITLE.wrap(printed, SUBTITLE.em(width), 0, ALL_LINES, mut spans)
-        for span in spans {
-            let line = printed.line(span)
-            if span.a < span.b {
-                let idx = push_text(mut arena, mut staged, mut widths, line, SUBTITLE.measure(line))
-                ops.push(DraftOp.Text { x: MARGIN, y: y, bytes_index: idx, style: SUBTITLE, color: GRAY })
-            }
-            bottom = y + SUBTITLE.size
-            y = y + SUBTITLE_LEADING
-        }
+        let remaining = max_text_h - (y - MARGIN)
+        let cap_s = if remaining < SUBTITLE.size { 0u64 } else { ((remaining - SUBTITLE.size) / SUBTITLE_LEADING + 1).to_u64() }
+        let (next_y, next_bottom, shown_s) = push_header_lines(ctx.print(doc.subtitle), dots, SUBTITLE, SUBTITLE_LEADING, GRAY, width, cap_s, y, mut ops, mut arena, mut staged, mut widths)
+        y = next_y
+        // With no subtitle line shown the bottom stays at the title's.
+        if shown_s > 0u64 { bottom = next_bottom }
     }
     let text_h = bottom - MARGIN
     let header_h: i64 = if has_logo && logo_h > text_h { logo_h } else { text_h }
@@ -500,7 +535,8 @@ priv fn first_header(doc: Document, ctx: LayoutCtx, assets: Assets, mut arena: V
 
 priv fn continuation_page(doc: Document, ctx: LayoutCtx, mut arena: Vec<u8>, mut spans: Vec<(u64, u64)>, mut widths: Vec<i64>) -> DraftPage {
     let ops: Vec<DraftOp> = []
-    let printed = ctx.print(doc.title)
+    let flat = flattened(ctx.print(doc.title))
+    let printed = Printed { bytes: flat.view_of() }
     let dots = ctx.print("...")
     let fit = fit_line(printed, RUNNING, ctx.content_w, dots)
     let color = ctx.accent.readable()
