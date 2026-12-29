@@ -1,0 +1,663 @@
+namespace etch
+
+// ── Stress and edge-case tests ──────────────────────────────────────────────
+//
+// End-to-end layouts the per-module suites do not pin: overlong first-page
+// headers, widow/orphan text pagination, newline hygiene in single-line
+// chrome, unicode/RTL degradation, long unbroken strings, complex and wide
+// tables, page-break churn over many blocks, and malformed/empty specs.
+// Page-geometry expectations use A4 portrait with a one-line document title
+// "T" (no subtitle/logo): first-page capacity 49 BODY lines, fresh
+// continuation capacity 50 BODY lines.
+
+priv fn st_doc(title: str, blocks: Vec<Block>) -> Document {
+    Document {
+        title: title.clone(),
+        subtitle: "",
+        brand: Brand.default(),
+        page: PageSpec.default(),
+        footer: FooterSpec.default(),
+        blocks: blocks.clone(),
+    }
+}
+
+priv fn st_assets() -> Assets {
+    Assets { pictures: [], logo: .None, image_slots: [] }
+}
+
+/// Runs the flow engine with empty assets and returns its layout error, or
+/// `InvalidLayout` when it (unexpectedly) succeeds.
+priv fn st_flow_error(doc: Document) -> Error {
+    let assets = st_assets()
+    try {
+        let _ = flow_document(doc, mut assets)?
+        Error.InvalidLayout
+    } catch {
+        Error.BadImage { path } => Error.BadImage { path: path },
+        Error.TooManyColumns => Error.TooManyColumns,
+        Error.BlockTooLarge { index } => Error.BlockTooLarge { index: index },
+        Error.Io { path } => Error.Io { path: path },
+        Error.InvalidPlan { index } => Error.InvalidPlan { index: index },
+        Error.InvalidLayout => Error.InvalidLayout,
+    }
+}
+
+priv fn st_check_bounds(pages: Vec<Page>, doc: Document) {
+    let (page_w, page_h) = page_dimensions(doc.page)
+    for k in 0u64..pages.len() {
+        for op in pages[k].ops {
+            match op {
+                .Rect { x, y, w, h, .. } | .Pill { x, y, w, h, .. } | .Image { x, y, w, h, .. } => {
+                    assert x >= 0 && y >= 0 && w >= 0 && h >= 0
+                    assert x + w <= page_w && y + h <= page_h
+                },
+                .Text { x, y, text, style, .. } => {
+                    let w = style.measure(text)
+                    assert x >= 0 && y >= 0
+                    assert x + w <= page_w && y + style.size <= page_h
+                },
+            }
+        }
+    }
+}
+
+priv fn st_count_style(page: Page, style: TextStyle) -> u64 {
+    let n = 0u64
+    for op in page.ops {
+        match op {
+            .Text { text, style: st, .. } => {
+                if st == style && text.bytes.len() > 0 { n = n + 1 }
+            },
+            _ => (),
+        }
+    }
+    n
+}
+
+priv fn st_body_counts(pages: Vec<Page>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in 0u64..pages.len() { out.push(st_count_style(pages[k], BODY)) }
+    out
+}
+
+priv fn st_text_on(page: Page, s: str) -> bool {
+    let want = std.bytes.of_str(s)
+    for op in page.ops {
+        match op {
+            .Text { text, .. } => {
+                if same(text.bytes, want) { return true }
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+priv fn st_lines(n: u64, marker: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..n {
+        if i > 0u64 { b.push_byte(10u8) }
+        b.push_str(marker)
+        b.push_u64(i)
+    }
+    b.to_str() ?? ""
+}
+
+priv fn st_repeat(ch: u8, n: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    for _ in 0u64..n { b.push_byte(ch) }
+    b.to_str() ?? ""
+}
+
+priv fn st_rejects(input: str) -> bool {
+    try {
+        let _ = parse_document(std.bytes.of_str(input))?
+        false
+    } catch {
+        DocError { path, message } => {
+            assert path.len() > 0u64
+            assert message.len() > 0u64
+            true
+        },
+    }
+}
+
+// ── First-page header truncation ────────────────────────────────────────────
+
+test "stress: overlong first-page title and subtitle truncate with dots" {
+    let doc = Document {
+        title: st_repeat(84u8, 3000u64),
+        subtitle: st_repeat(115u8, 3000u64),
+        brand: Brand.default(),
+        page: PageSpec.default(),
+        footer: FooterSpec.default(),
+        blocks: [Block.Text { title: "", text: "hello body" }],
+    }
+    let assets = st_assets()
+    let (pages, count, lost) = flow_document(doc, mut assets)?
+    assert lost == 0u64
+    assert count >= 1u64
+    // Header stays in bounds; the accent rule and block still fit the page.
+    st_check_bounds(pages, doc)
+    let bottom = content_bottom(84200)
+    let rule_ok = false
+    for op in pages[0].ops {
+        match op {
+            .Rect { y, h, .. } => {
+                if h == HEAD_RULE_H {
+                    assert y + h <= bottom
+                    rule_ok = true
+                }
+            },
+            _ => (),
+        }
+    }
+    assert rule_ok
+    // Truncated title still fills the header area and ends with "...".
+    assert st_count_style(pages[0], TITLE) >= 20u64
+    assert st_text_on(pages[0], "...")
+    // Subtitle is squeezed out or truncated to a line; never overflows.
+    for op in pages[0].ops {
+        match op {
+            .Text { y, style, .. } => {
+                if style == SUBTITLE { assert y + style.size <= bottom }
+            },
+            _ => (),
+        }
+    }
+    let found_body = false
+    for k in 0u64..pages.len() {
+        if st_text_on(pages[k], "hello body") { found_body = true }
+    }
+    assert found_body
+
+    // Letter landscape (shortest page): same guarantee.
+    let doc2 = Document {
+        title: st_repeat(84u8, 3000u64),
+        subtitle: "",
+        brand: Brand.default(),
+        page: PageSpec { size: PageSize.Letter, landscape: true },
+        footer: FooterSpec.default(),
+        blocks: [],
+    }
+    let assets2 = st_assets()
+    let (pages2, _, _) = flow_document(doc2, mut assets2)?
+    st_check_bounds(pages2, doc2)
+    assert st_text_on(pages2[0], "...")
+}
+
+// ── Widow/orphan pagination ─────────────────────────────────────────────────
+
+test "stress: text pagination avoids single-line widows" {
+    // 50 lines: greedy split [49, 1] becomes [48, 2].
+    let doc50 = st_doc("T", [Block.Text { title: "", text: st_lines(50u64, "L") }])
+    let assets = st_assets()
+    let (pages, count, _) = flow_document(doc50, mut assets)?
+    assert count == 2u64
+    let counts = st_body_counts(pages)
+    assert counts.len() == 2u64 && counts[0] == 48u64 && counts[1] == 2u64
+    st_check_bounds(pages, doc50)
+
+    // 100 lines: [49, 50, 1] becomes [49, 49, 2] (borrow from full page).
+    let doc100 = st_doc("T", [Block.Text { title: "", text: st_lines(100u64, "L") }])
+    let assets2 = st_assets()
+    let (pages2, count2, _) = flow_document(doc100, mut assets2)?
+    assert count2 == 3u64
+    let counts2 = st_body_counts(pages2)
+    assert counts2.len() == 3u64 && counts2[0] == 49u64 && counts2[1] == 49u64 && counts2[2] == 2u64
+
+    // No widow to fix: splits stay greedy.
+    let doc51 = st_doc("T", [Block.Text { title: "", text: st_lines(51u64, "L") }])
+    let assets3 = st_assets()
+    let (pages3, _, _) = flow_document(doc51, mut assets3)?
+    let counts3 = st_body_counts(pages3)
+    assert counts3.len() == 2u64 && counts3[0] == 49u64 && counts3[1] == 2u64
+    let doc99 = st_doc("T", [Block.Text { title: "", text: st_lines(99u64, "L") }])
+    let assets4 = st_assets()
+    let (pages4, _, _) = flow_document(doc99, mut assets4)?
+    let counts4 = st_body_counts(pages4)
+    assert counts4.len() == 2u64 && counts4[0] == 49u64 && counts4[1] == 50u64
+}
+
+test "stress: text pagination avoids orphans at page bottoms" {
+    // 47 lines leave room for exactly one line of the next block; the whole
+    // block moves to page 2 instead of stranding its first line.
+    let blocks: Vec<Block> = [
+        Block.Text { title: "", text: st_lines(47u64, "A") },
+        Block.Text { title: "", text: st_lines(5u64, "B") },
+    ]
+    let doc = st_doc("T", blocks)
+    let assets = st_assets()
+    let (pages, count, _) = flow_document(doc, mut assets)?
+    assert count == 2u64
+    let counts = st_body_counts(pages)
+    assert counts.len() == 2u64 && counts[0] == 47u64 && counts[1] == 5u64
+    assert !st_text_on(pages[0], "B0")
+    assert st_text_on(pages[1], "B0")
+
+    // A titled block that cannot keep title + 2 lines together moves whole.
+    let blocks2: Vec<Block> = [
+        Block.Text { title: "", text: st_lines(47u64, "A") },
+        Block.Text { title: "BTitle", text: st_lines(5u64, "B") },
+    ]
+    let doc2 = st_doc("T", blocks2)
+    let assets2 = st_assets()
+    let (pages2, count2, _) = flow_document(doc2, mut assets2)?
+    assert count2 == 2u64
+    assert !st_text_on(pages2[0], "BTitle")
+    assert st_text_on(pages2[1], "BTitle")
+    assert st_text_on(pages2[1], "B0")
+
+    // Single-line blocks may still end a page (nothing to keep together).
+    let blocks3: Vec<Block> = [
+        Block.Text { title: "", text: st_lines(47u64, "A") },
+        Block.Text { title: "", text: "only" },
+    ]
+    let doc3 = st_doc("T", blocks3)
+    let assets3 = st_assets()
+    let (pages3, count3, _) = flow_document(doc3, mut assets3)?
+    assert count3 == 1u64
+    assert st_text_on(pages3[0], "only")
+    st_check_bounds(pages3, doc3)
+}
+
+// ── Newline hygiene in single-line chrome ───────────────────────────────────
+
+test "stress: no text op anywhere contains a newline byte" {
+    let doc = Document {
+        title: "Alpha\nBeta Gamma Delta Epsilon Zeta Eta Theta",
+        subtitle: "sub\ntitle here",
+        brand: Brand.default(),
+        page: PageSpec.default(),
+        footer: FooterSpec { text: "left\nright", audit: "audit\nline", page_numbers: true },
+        blocks: [
+            Block.Text { title: "T\nT", text: st_lines(80u64, "N") },
+            Block.Kpis { title: "", items: [Kpi { label: "la\nbel", value: "va\nl", tone: Tone.Neutral }] },
+            Block.Callout { title: "c\nt", body: "bo\ndy", tone: Tone.Warning },
+            Block.KeyValue { title: "", columns: 2u8, items: [KeyValueItem { key: "k\nk", value: "v\nv" }] },
+            Block.Table {
+                title: "",
+                columns: ["A\nB", "C"],
+                rows: [["x\ny", "z"]],
+                align: [.None, .None],
+                signed: [],
+                badges: [],
+            },
+        ],
+    }
+    let assets = st_assets()
+    let (pages, count, _) = flow_document(doc, mut assets)?
+    // Long text forces continuation pages, exercising the running header.
+    assert count >= 2u64
+    st_check_bounds(pages, doc)
+    for k in 0u64..pages.len() {
+        for op in pages[k].ops {
+            match op {
+                .Text { text, .. } => {
+                    for c in text.bytes { assert c != 10u8 }
+                },
+                _ => (),
+            }
+        }
+    }
+    // Footer breaks flatten to spaces instead of leaking byte 10.
+    assert st_text_on(pages[0], "left right")
+    assert st_text_on(pages[0], "audit line")
+}
+
+// ── Unicode, RTL, and lost characters ───────────────────────────────────────
+
+test "stress: unicode and RTL text degrade to question marks with a lost count" {
+    let doc = Document {
+        title: "😀 Report",
+        subtitle: "café € — naïve résumé",
+        brand: Brand.default(),
+        page: PageSpec.default(),
+        footer: FooterSpec.default(),
+        blocks: [
+            Block.Text { title: "", text: "سلام" },
+            Block.Text { title: "", text: "café €100 naïve résumé" },
+            Block.Text { title: "", text: "שלום 😀🎉" },
+        ],
+    }
+    let assets = st_assets()
+    let (pages, _, lost) = flow_document(doc, mut assets)?
+    // Emoji in the title (1) + Arabic (4) + Hebrew (4) + emoji (2); the
+    // accented Latin text and €/— are in WinAnsi and lose nothing.
+    assert lost == 11u64
+    st_check_bounds(pages, doc)
+    provide { std.tasks.Tasks.Deterministic } {
+        let assets = st_assets()
+        let rendered = render(doc, assets)?
+        assert rendered.lost == 11u64
+        assert rendered.pages >= 1u64
+        assert rendered.pdf.len() > 8u64
+        assert same(rendered.pdf.view_of()[0..8], std.bytes.of_str("%PDF-1.4"))
+    }
+}
+
+// ── Long unbroken strings ───────────────────────────────────────────────────
+
+priv fn st_style_bytes(pages: Vec<Page>, style: TextStyle) -> u64 {
+    let n = 0u64
+    for k in 0u64..pages.len() {
+        for op in pages[k].ops {
+            match op {
+                .Text { text, style: st, .. } => {
+                    if st == style { n = n + text.bytes.len() }
+                },
+                _ => (),
+            }
+        }
+    }
+    n
+}
+
+test "stress: long unbroken words wrap inside the word without losing bytes" {
+    let word = st_repeat(97u8, 20000u64)
+    let doc = st_doc("T", [Block.Text { title: "", text: word }])
+    let assets = st_assets()
+    let (pages, count, lost) = flow_document(doc, mut assets)?
+    assert lost == 0u64
+    assert count >= 2u64
+    st_check_bounds(pages, doc)
+    assert st_style_bytes(pages, BODY) == 20000u64
+
+    // Same inside a narrow table column; the row splits across pages.
+    let cell = st_repeat(120u8, 10000u64)
+    let doc2 = st_doc("T", [Block.Table {
+        title: "",
+        columns: ["H"],
+        rows: [[cell], ["after"]],
+        align: [.None],
+        signed: [],
+        badges: [],
+    }])
+    let assets2 = st_assets()
+    let (pages2, count2, _) = flow_document(doc2, mut assets2)?
+    assert count2 >= 2u64
+    st_check_bounds(pages2, doc2)
+    assert st_style_bytes(pages2, TABLE_BODY) == 10000u64 + 5u64
+    let found_after = false
+    for k in 0u64..pages2.len() {
+        if st_text_on(pages2[k], "after") { found_after = true }
+    }
+    assert found_after
+}
+
+test "stress: oversized atomic blocks fail with BlockTooLarge and the block index" {
+    let kpi_doc = st_doc("T", [
+        Block.Text { title: "", text: "intro" },
+        Block.Kpis { title: "", items: [Kpi { label: "L", value: st_repeat(118u8, 5000u64), tone: Tone.Neutral }] },
+    ])
+    assert st_flow_error(kpi_doc) == Error.BlockTooLarge { index: 1u64 }
+
+    let callout_doc = st_doc("T", [Block.Callout { title: "", body: st_repeat(99u8, 8000u64), tone: Tone.Neutral }])
+    assert st_flow_error(callout_doc) == Error.BlockTooLarge { index: 0u64 }
+}
+
+// ── Complex tables ──────────────────────────────────────────────────────────
+
+test "stress: complex tables paginate, split tall rows, and keep headers" {
+    // Single column, 300 rows: header repeats on every page.
+    let rows: Vec<Vec<str>> = []
+    for i in 0u64..300 {
+        rows.push(["Row $i", "x"])
+    }
+    let doc = st_doc("T", [Block.Table {
+        title: "Big",
+        columns: ["A", "B"],
+        rows: rows,
+        align: [.None, .None],
+        signed: [],
+        badges: [],
+    }])
+    let assets = st_assets()
+    let (pages, count, _) = flow_document(doc, mut assets)?
+    assert count >= 3u64
+    st_check_bounds(pages, doc)
+    for k in 0u64..pages.len() {
+        assert st_count_style(pages[k], TABLE_HEAD) >= 1u64
+    }
+
+    // All-empty cells still paginate one line per row.
+    let empty_rows: Vec<Vec<str>> = []
+    for _ in 0u64..12 { empty_rows.push(["", "", ""]) }
+    let doc2 = st_doc("T", [Block.Table {
+        title: "",
+        columns: ["A", "B", "C"],
+        rows: empty_rows,
+        align: [.None, .None, .None],
+        signed: [],
+        badges: [],
+    }])
+    let assets2 = st_assets()
+    let (pages2, _, _) = flow_document(doc2, mut assets2)?
+    st_check_bounds(pages2, doc2)
+    assert st_count_style(pages2[0], TABLE_HEAD) == 3u64
+
+    // 200 distinct auto-badge values (past the 64-value palette cap).
+    let badge_rows: Vec<Vec<str>> = []
+    for i in 0u64..200 { badge_rows.push(["V$i"]) }
+    let doc3 = st_doc("T", [Block.Table {
+        title: "",
+        columns: ["S"],
+        rows: badge_rows,
+        align: [.None],
+        signed: [],
+        badges: [BadgeSpec { column: 0u64, pairs: [] }],
+    }])
+    let assets3 = st_assets()
+    let (pages3, count3, _) = flow_document(doc3, mut assets3)?
+    assert count3 >= 2u64
+    st_check_bounds(pages3, doc3)
+
+    // A row taller than a page splits with resume; the next row follows.
+    let tall = st_lines(120u64, "MID")
+    let doc4 = st_doc("T", [Block.Table {
+        title: "",
+        columns: ["A", "B"],
+        rows: [["r0", "x"], [tall, "y"], ["after", "z"]],
+        align: [.None, .None],
+        signed: [],
+        badges: [],
+    }])
+    let assets4 = st_assets()
+    let (pages4, count4, _) = flow_document(doc4, mut assets4)?
+    assert count4 >= 3u64
+    st_check_bounds(pages4, doc4)
+    let found = false
+    for k in 0u64..pages4.len() {
+        if st_text_on(pages4[k], "after") { found = true }
+        assert st_count_style(pages4[k], TABLE_HEAD) >= 1u64
+    }
+    assert found
+}
+
+priv fn st_wide_json(ncols: u64, landscape: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"title\":\"Wide\",\"page\":{\"landscape\":")
+    b.push_str(if landscape { "true" } else { "false" })
+    b.push_str("},\"blocks\":[{\"type\":\"table\",\"columns\":[")
+    for i in 0u64..ncols {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_str("\"C")
+        b.push_u64(i)
+        b.push_byte(34u8)
+    }
+    b.push_str("],\"rows\":[[")
+    for i in 0u64..ncols {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_str("\"1\"")
+    }
+    b.push_str("]]}]}")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "stress: thirty columns fail in portrait and fit in landscape" {
+    let portrait = parse_document(st_wide_json(30u64, false).view_of())?
+    assert st_flow_error(portrait) == Error.TooManyColumns
+    let landscape = parse_document(st_wide_json(30u64, true).view_of())?
+    let assets = st_assets()
+    let (pages, _, _) = flow_document(landscape, mut assets)?
+    st_check_bounds(pages, landscape)
+}
+
+// ── Page-break churn over many blocks ───────────────────────────────────────
+
+test "stress: hundreds of alternating blocks flow without churn failures" {
+    let blocks: Vec<Block> = []
+    for i in 0u64..240 {
+        match i % 4u64 {
+            0u64 => blocks.push(Block.Kpis {
+                title: "K$i",
+                items: [
+                    Kpi { label: "Label", value: "$ $i", tone: Tone.Neutral },
+                    Kpi { label: "Other", value: "+$2", tone: Tone.Positive },
+                ],
+            }),
+            1u64 => blocks.push(Block.Callout { title: "", body: "Callout body $i with enough words to wrap onto a second line here.", tone: Tone.Warning }),
+            2u64 => blocks.push(Block.Text { title: "", text: "Short text $i.\nSecond line." }),
+            _ => blocks.push(Block.KeyValue {
+                title: "",
+                columns: 2u8,
+                items: [
+                    KeyValueItem { key: "Key $i", value: "Value" },
+                    KeyValueItem { key: "Rate", value: "1.20%" },
+                ],
+            }),
+        }
+    }
+    let doc = st_doc("Churn", blocks)
+    let assets = st_assets()
+    let (pages, count, lost) = flow_document(doc, mut assets)?
+    assert lost == 0u64
+    assert count >= 10u64
+    assert pages.len() == count
+    st_check_bounds(pages, doc)
+}
+
+// ── Malformed and empty specs ───────────────────────────────────────────────
+
+test "stress: malformed specs reject cleanly at every level" {
+    let bad: [str] = [
+        // Table columns/rows/cells of every wrong JSON type.
+        r##"{"title":"T","blocks":[{"type":"table","columns":[null],"rows":[]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"table","columns":[7],"rows":[]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"table","columns":[true],"rows":[]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"table","columns":[[]],"rows":[]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"table","columns":[{}],"rows":[]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"table","columns":["A","A"],"rows":[]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"table","columns":[""],"rows":[]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"table","columns":["A"],"rows":"x"}]}"##,
+        r##"{"title":"T","blocks":[{"type":"table","columns":["A"],"rows":[7]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"table","columns":["A"],"rows":[[null]]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"table","columns":["A"],"rows":[[true]]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"table","columns":["A"],"rows":[[{}]]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"table","columns":["A"],"rows":[["x","y"]]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"table","columns":["A"]}]}"##,
+        // align / signed / badges shapes.
+        r##"{"title":"T","blocks":[{"type":"table","columns":["A"],"rows":[],"align":"left"}]}"##,
+        r##"{"title":"T","blocks":[{"type":"table","columns":["A"],"rows":[],"align":[7]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"table","columns":["A"],"rows":[],"align":["center"]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"table","columns":["A"],"rows":[],"align":["left","right"]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"table","columns":["A"],"rows":[],"signed":"A"}]}"##,
+        r##"{"title":"T","blocks":[{"type":"table","columns":["A"],"rows":[],"signed":[7]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"table","columns":["A"],"rows":[],"signed":["A","A"]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"table","columns":["A"],"rows":[],"signed":["A"],"badges":{"A":{"x":"red"}}}]}"##,
+        r##"{"title":"T","blocks":[{"type":"table","columns":["A"],"rows":[],"badges":[]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"table","columns":["A"],"rows":[],"badges":{"Nope":{}}}]}"##,
+        r##"{"title":"T","blocks":[{"type":"table","columns":["A"],"rows":[],"badges":{"A":7}}]}"##,
+        r##"{"title":"T","blocks":[{"type":"table","columns":["A"],"rows":[],"badges":{"A":{"x":7}}}]}"##,
+        r##"{"title":"T","blocks":[{"type":"table","columns":["A"],"rows":[],"badges":{"A":{"x":null}}}]}"##,
+        r##"{"title":"T","blocks":[{"type":"table","columns":["A"],"rows":[],"badges":{"A":{"x":"chartreuse"}}}]}"##,
+        // KPI / keyvalue shapes.
+        r##"{"title":"T","blocks":[{"type":"kpis","items":[{"label":"a","value":"1"},{"label":"b","value":"2"},{"label":"c","value":"3"},{"label":"d","value":"4"},{"label":"e","value":"5"}]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"kpis","items":[{"label":"a"}]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"kpis","items":[{"label":"","value":"1"}]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"keyvalue","items":[{"key":"k"}]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"keyvalue","items":[{"key":"","value":"v"}]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"keyvalue","columns":0,"items":[{"key":"k","value":"v"}]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"keyvalue","columns":4,"items":[{"key":"k","value":"v"}]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"keyvalue","columns":-1,"items":[{"key":"k","value":"v"}]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"keyvalue","columns":2.0,"items":[{"key":"k","value":"v"}]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"keyvalue","columns":2e0,"items":[{"key":"k","value":"v"}]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"keyvalue","columns":99999999999999999999999,"items":[{"key":"k","value":"v"}]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"keyvalue","columns":"2","items":[{"key":"k","value":"v"}]}]}"##,
+        r##"{"title":"T","blocks":[{"type":"keyvalue","columns":true,"items":[{"key":"k","value":"v"}]}]}"##,
+        // Text / callout / image shapes.
+        r##"{"title":"T","blocks":[{"type":"text","title":7,"text":"x"}]}"##,
+        r##"{"title":"T","blocks":[{"type":"callout","body":"x","tone":7}]}"##,
+        r##"{"title":"T","blocks":[{"type":"image","src":""}]}"##,
+        r##"{"title":"T","blocks":[{"type":"image","src":7}]}"##,
+        r##"{"title":"T","blocks":[{"type":"image","src":"a.png","caption":7}]}"##,
+        r##"{"title":"T","blocks":[{"type":"image","caption":"c"}]}"##,
+        // Top-level mistyped fields.
+        r##"{"title":"T","page":{"size":7},"blocks":[]}"##,
+        r##"{"title":"T","footer":{"page_numbers":null},"blocks":[]}"##,
+        r##"{"title":"T","brand":{"color":7},"blocks":[]}"##,
+        r##"{"title":"T","blocks":[true]}"##,
+        // JSON syntax errors.
+        r##"{"title":"T","blocks":[],}"##,
+        r##"{'title':'T','blocks':[]}"##,
+        r##"{"title":"T","blocks":[{"type":"keyvalue","columns":NaN,"items":[{"key":"k","value":"v"}]}]}"##,
+    ]
+    for input in bad {
+        assert st_rejects(input)
+    }
+    // The float-columns error names the field path.
+    try {
+        let _ = parse_document(std.bytes.of_str(r##"{"title":"T","blocks":[{"type":"keyvalue","columns":2.0,"items":[{"key":"k","value":"v"}]}]}"##))?
+        assert false
+    } catch {
+        DocError { path, message } => {
+            assert path == "/blocks/0/columns"
+            assert message.len() > 0u64
+        },
+    }
+}
+
+test "stress: empty and whitespace specs that are valid still render" {
+    let doc = parse_document(std.bytes.of_str(r##"{"title":"   ","blocks":[{"type":"text","text":" "},{"type":"table","columns":["A"],"rows":[[""]],"signed":[],"badges":{}},{"type":"keyvalue","items":[{"key":"k","value":""}]}]}"##))?
+    assert doc.title == "   "
+    let assets = st_assets()
+    let (pages, count, _) = flow_document(doc, mut assets)?
+    assert count == 1u64
+    st_check_bounds(pages, doc)
+
+    // Newline-only text renders as blank height, not an error.
+    let doc2 = st_doc("T", [Block.Text { title: "", text: "\n\n" }])
+    let assets2 = st_assets()
+    let (pages2, count2, _) = flow_document(doc2, mut assets2)?
+    assert count2 == 1u64
+    st_check_bounds(pages2, doc2)
+}
+
+test "stress: duplicate JSON keys keep the last value" {
+    let doc = parse_document(std.bytes.of_str(r##"{"title":"First","title":"Second","blocks":[]}"##))?
+    assert doc.title == "Second"
+}
+
+// ── Committed stress example ────────────────────────────────────────────────
+
+test "stress: committed stress example validates, flows, and renders" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let path = "examples/stress.json"
+        let bytes = std.sys.Fs.read(path)?
+        let doc = parse_document(bytes.view_of())?
+        assert doc.blocks.len() >= 5u64
+        let assets = st_assets()
+        let (pages, count, lost) = flow_document(doc, mut assets)?
+        assert count >= 2u64
+        assert lost == 0u64
+        st_check_bounds(pages, doc)
+        let assets2 = st_assets()
+        let rendered = render(doc, assets2)?
+        assert rendered.pages == count
+        assert rendered.lost == 0u64
+        assert rendered.pdf.len() > 8u64
+        assert same(rendered.pdf.view_of()[0..8], std.bytes.of_str("%PDF-1.4"))
+        let tail = std.bytes.of_str("%%EOF")
+        assert same(rendered.pdf.view_of()[rendered.pdf.len() - tail.len()..rendered.pdf.len()], tail)
+    }
+}

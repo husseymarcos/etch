@@ -1,0 +1,164 @@
+namespace etch
+
+// ── Benchmarks (`blood bench`) ──────────────────────────────────────────────
+//
+// In-memory benches for the hot paths: JSON parsing/validation, table
+// planning, document flow (planning + pagination), and text wrapping.
+// Run with `blood bench` or `./bench.sh` (which also times the CLI
+// end-to-end). Benchmark functions take no `needs`/`fails`, so asset I/O
+// and PDF rendering (which needs tasks) are covered by bench.sh instead.
+
+/// 5,000-row signed/badge table JSON with mixed blocks before it, built
+/// once per bench (the same shape as the acceptance stress document).
+priv fn bn_table_json(rows: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"title\":\"Bench Statement\",\"brand\":{\"color\":\"#0e7490\"},\"page\":{\"size\":\"a4\"},\"footer\":{\"text\":\"Bench\",\"page_numbers\":true},\"blocks\":[")
+    b.push_str("{\"type\":\"text\",\"title\":\"Intro\",\"text\":\"Benchmark intro paragraph.\\n\\nSecond paragraph.\"},")
+    b.push_str("{\"type\":\"kpis\",\"title\":\"Totals\",\"items\":[{\"label\":\"Rows\",\"value\":\"5,000\"}]},")
+    b.push_str("{\"type\":\"callout\",\"title\":\"Note\",\"body\":\"Benchmark document.\",\"tone\":\"warning\"},")
+    b.push_str("{\"type\":\"keyvalue\",\"title\":\"Details\",\"columns\":2,\"items\":[{\"key\":\"Partner\",\"value\":\"Bench\"},{\"key\":\"Period\",\"value\":\"March 2026\"}]},")
+    b.push_str("{\"type\":\"table\",\"title\":\"Detail\",\"columns\":[\"Date\",\"Merchant\",\"Plan\",\"Commission\",\"Change\",\"Status\"],\"rows\":[")
+    for i in 0u64..rows {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_str("[\"2026-03-")
+        let day = 1u64 + (i % 28u64)
+        if day < 10u64 { b.push_byte(48u8) }
+        b.push_u64(day)
+        b.push_str("\",\"Merchant ")
+        b.push_u64(i % 7u64)
+        b.push_str("\",\"")
+        b.push_str(if i % 3u64 == 0u64 { "Starter" } else if i % 3u64 == 1u64 { "Growth" } else { "Scale" })
+        b.push_str("\",\"")
+        b.push_str(if i % 3u64 == 0u64 { "-" } else { "+" })
+        b.push_str("$ ")
+        b.push_u64((i * 137u64) % 9000u64 + 100u64)
+        b.push_str("\",\"")
+        b.push_str(if i % 2u64 == 0u64 { "+" } else { "-" })
+        b.push_str("1.0%\",\"")
+        b.push_str(if i % 3u64 == 0u64 { "Paid" } else if i % 3u64 == 1u64 { "Pending" } else { "Review" })
+        b.push_str("\"]")
+    }
+    b.push_str("],\"signed\":[\"Commission\",\"Change\"],\"badges\":{\"Status\":{\"Paid\":\"green\",\"Pending\":\"amber\",\"Review\":\"red\"}}}]}")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn bn_long_text_doc(lines: u64) -> Document {
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..lines {
+        if i > 0u64 { b.push_byte(10u8) }
+        b.push_str("Line ")
+        b.push_u64(i)
+        b.push_str(": deterministic content for the long-text flow benchmark.")
+    }
+    Document {
+        title: "Bench Text",
+        subtitle: "",
+        brand: Brand.default(),
+        page: PageSpec.default(),
+        footer: FooterSpec { text: "Bench", audit: "", page_numbers: true },
+        blocks: [Block.Text { title: "Long text", text: b.to_str() ?? "" }],
+    }
+}
+
+priv fn bn_flow_pages(doc: Document, mut assets: Assets) -> u64 {
+    try {
+        let (_, count, _) = flow_document(doc, mut assets)?
+        count
+    } catch {
+        Error.BadImage { .. } => 0u64,
+        Error.TooManyColumns => 0u64,
+        Error.BlockTooLarge { .. } => 0u64,
+        Error.Io { .. } => 0u64,
+        Error.InvalidPlan { .. } => 0u64,
+        Error.InvalidLayout => 0u64,
+    }
+}
+
+/// Strict JSON parse + schema validation of a 5,000-row table document.
+pub fn bench_parse_table_5000(mut b: std.perf.Bencher) -> u64 {
+    let json = bn_table_json(5000u64)
+    let acc = 0u64
+    while b.step() {
+        let n = try {
+            let doc = parse_document(json.view_of())?
+            doc.blocks.len() + doc.title.len()
+        } catch {
+            DocError { .. } => 0u64,
+        }
+        acc = acc.wrapping_add(n)
+    }
+    acc
+}
+
+/// Table planning only (column fitting, cell cache, pagination pieces).
+pub fn bench_plan_table_5000(mut b: std.perf.Bencher) -> u64 {
+    let json = bn_table_json(5000u64)
+    let doc = try {
+        parse_document(json.view_of())?
+    } catch {
+        DocError { .. } => return 0u64,
+    }
+    let assets = Assets { pictures: [], logo: .None, image_slots: [] }
+    let _ = prepare_texts(doc, mut assets)
+    let ctx = layout_ctx(doc, assets)
+    let space = BlockSpace { current: ctx.fresh, fresh: ctx.fresh }
+    let acc = 0u64
+    while b.step() {
+        let n = try {
+            let plan = plan_table(4u64, doc, ctx, space, assets)?
+            plan.pieces.len()
+        } catch {
+            Error.BadImage { .. } => 0u64,
+            Error.TooManyColumns => 0u64,
+            Error.BlockTooLarge { .. } => 0u64,
+            Error.Io { .. } => 0u64,
+            Error.InvalidPlan { .. } => 0u64,
+            Error.InvalidLayout => 0u64,
+        }
+        acc = acc.wrapping_add(n)
+    }
+    acc
+}
+
+/// Full flow (all planners, pagination, chrome) of the 5,000-row document.
+pub fn bench_flow_table_5000(mut b: std.perf.Bencher) -> u64 {
+    let json = bn_table_json(5000u64)
+    let doc = try {
+        parse_document(json.view_of())?
+    } catch {
+        DocError { .. } => return 0u64,
+    }
+    let assets = Assets { pictures: [], logo: .None, image_slots: [] }
+    let acc = 0u64
+    while b.step() {
+        acc = acc.wrapping_add(bn_flow_pages(doc, mut assets))
+    }
+    acc
+}
+
+/// Full flow of a 2,500-line text document (wrap + split across pages).
+pub fn bench_flow_long_text(mut b: std.perf.Bencher) -> u64 {
+    let doc = bn_long_text_doc(2500u64)
+    let assets = Assets { pictures: [], logo: .None, image_slots: [] }
+    let acc = 0u64
+    while b.step() {
+        acc = acc.wrapping_add(bn_flow_pages(doc, mut assets))
+    }
+    acc
+}
+
+/// Wrapping a single 100,000-character word with no spaces.
+pub fn bench_wrap_unbroken_word(mut b: std.perf.Bencher) -> u64 {
+    let bytes = std.bytes.Bytes.with_capacity(100000u64)
+    for _ in 0u64..100000u64 { bytes.push_byte(97u8) }
+    let word = bytes.to_str() ?? ""
+    let name = Name.of(word)
+    let printed = Printed { bytes: name.text.view_of() }
+    let spans: Vec<Span> = []
+    let acc = 0u64
+    while b.step() {
+        BODY.wrap(printed, BODY.em(52300i64), 0u64, ALL_LINES, mut spans)
+        acc = acc.wrapping_add(spans.len())
+    }
+    acc
+}

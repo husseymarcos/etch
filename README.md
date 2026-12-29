@@ -13,9 +13,10 @@ without headless Chrome, HTML-to-PDF bridges, or multi-hundred-megabyte runtimes
 
 ## Features
 
-- **Branded headers & footers:** logo, title/subtitle, accent color, running header on continuation pages, page numbers (`Page k of N`), and audit footers.
+- **Branded headers & footers:** logo, title/subtitle, accent color, running header on continuation pages, page numbers (`Page k of N`), and audit footers. Overlong first-page titles/subtitles truncate with `...` instead of overflowing the page.
 - **Six block types:** wrapped `text`, `kpis` stat cards, `callout` boxes, `keyvalue` grids, paginated `table` blocks, and `image` blocks.
 - **Tables:** automatic pagination with repeated headers, column width fitting, wrapped cells, automatic or explicit alignment, green/red signed figures, and colored status badges.
+- **Paragraph-safe breaks:** text keeps at least two lines together at every page break (no orphan/widow lines); running headers and footers flatten line breaks to spaces.
 - **Embedded visuals:** PNG, JPEG, WebP, GIF, and BMP logos, charts, and thumbnails (charts are embedded as `image` blocks).
 - **Strict, safe input:** strict JSON schema validation with JSON Pointer errors; malformed or unknown fields are rejected before any asset is opened or PDF is written.
 - **Deterministic output:** PDF bytes are identical across repeated renders and across worker/thread counts; page compression runs in parallel batches.
@@ -43,6 +44,13 @@ Check and test:
 ```sh
 blood check
 blood test
+```
+
+Benchmark (in-process hot paths, plus end-to-end CLI timings):
+
+```sh
+blood bench
+./bench.sh
 ```
 
 ## CLI
@@ -294,6 +302,10 @@ is an optional string defaulting to `""`. Tone values are `neutral` (default),
 - [`examples/quote.json`](examples/quote.json) — A4 landscape catalog quote with
   `kpis`, `table`, an embedded `chart.png` image block with caption, and a
   `callout` (2 pages).
+- [`examples/stress.json`](examples/stress.json) — Asset-free layout stress
+  document: long paragraphs, all four KPI tones, a wrapping callout, a
+  3-column key-value grid, and a 36-row signed/badge table with wrapping
+  cells (2 pages). Render it with `etch examples/stress.json`.
 
 ## Rendering and visual behavior
 
@@ -302,14 +314,16 @@ is an optional string defaulting to `""`. Tone values are `neutral` (default),
   blocks.
 - **First-page header:** optional brand logo top-right in a 140×42pt box,
   20pt bold title wrapped around the logo, 10.5pt muted subtitle, and a 2pt
-  accent rule. **Continuation pages:** slim 8pt bold running title truncated
+  accent rule. If the wrapped title/subtitle outgrow the page they truncate
+  with `...` (the full title stays in the PDF `/Title` metadata). **Continuation pages:** slim 8pt bold running title truncated
   with `...` if needed and a 1pt accent rule; no logo/subtitle.
 - **Footer:** left `footer.text` at 8pt muted with `footer.audit` at 7pt muted
   below it; right `Page k of N` at 8pt muted when `page_numbers` is true. Long
-  lines truncate with `...`.
+  lines truncate with `...`; line breaks in footer text flatten to spaces.
 - **Blocks:** KPI cards and callouts share the tallest height in a row and move
   atomically to the next page; key-value and table rows paginate between rows
-  (table rows taller than a page split with resume); text splits between lines.
+  (table rows taller than a page split with resume); text splits between lines
+  keeping at least two lines together at every break (orphan/widow control).
 - **Fonts and PDF:** PDF 1.4 with built-in Helvetica and Helvetica-Bold
   (WinAnsi encoding), Flate-compressed page streams and images, `/Producer(Etch)`,
   and UTF-16BE `/Title`. Unsupported characters print as `?` with a stderr
@@ -319,13 +333,26 @@ is an optional string defaulting to `""`. Tone values are `neutral` (default),
 
 ### Performance
 
-Measured with the release binary on a 4 vCPU Linux dev machine (shared load, so
-wall times vary):
+Measured 2026-12-29 with the release binary on a 4 vCPU Linux dev machine
+(shared load, so wall times vary). Reproduce with `./bench.sh` (median of 7
+CLI runs) and `blood bench`:
 
-| Case | Median wall time | CPU time | Peak RSS |
-|---|---|---|---|
-| One-page `examples/proposal.json` (6 blocks, logo) | ~25 ms | ~20 ms | ~8 MB |
-| 5,000-row table + mixed blocks (140 pages) | ~0.23 s | ~0.08 s | ~17 MB |
+| Case | Median wall time |
+|---|---|
+| One-page `examples/proposal.json` (logo) | ~47 ms |
+| `examples/statement.json` (3 pages, logo) | ~54 ms |
+| `examples/quote.json` (2 pages, logo + chart) | ~67 ms |
+| `examples/stress.json` (2 pages, no assets) | ~23 ms |
+
+Peak RSS is ~8 MB on the statement. In-process medians from `blood bench`:
+
+| Benchmark | Median |
+|---|---|
+| `bench_parse_table_5000` (parse + validate 5,000 rows) | ~1.2 ms |
+| `bench_plan_table_5000` (table planning only) | ~28 ms |
+| `bench_flow_table_5000` (flow the 5,000-row document) | ~25 ms |
+| `bench_flow_long_text` (flow 2,500 lines) | ~1.1 ms |
+| `bench_wrap_unbroken_word` (wrap a 100,000-char word) | ~0.25 ms |
 
 ## Out of scope for v0.1
 
